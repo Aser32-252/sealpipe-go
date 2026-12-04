@@ -1,0 +1,44 @@
+{
+  // Sample multi-hop client configuration (compatible with both Go and Node.js CLIs)
+  "role": "client",
+  "mode": "onion",
+  "key": "./keys/client.key",
+  "pool": 2,
+
+  "http": "127.0.0.1:8080",
+  "socks": "127.0.0.1:1080",
+  "systemProxy": false,
+
+  "dns": {
+    "listen": "127.0.0.1:5353",
+    "upstream": "https://1.1.1.1/dns-query",
+    "direct": null,
+    "aaaa": false
+  },
+
+  "tun": {
+    "enabled": false,
+    "name": "sp0",
+    "mtu": 1360,
+    "dns": true,
+    "defaultRoute": true,
+    "exclude": [],
+    "routes": []
+  },
+
+  "hops": [
+    {
+      "endpoint": "198.51.100.10:5001",
+      "publicKey": "./keys/relay1.pub"
+    },
+    {
+      "endpoint": "wss://relay2.example.com/v1/sync",
+      "publicKey": "./keys/relay2.pub"
+    }
+  ],
+
+  "exit": {
+    "endpoint": "203.0.113.20:5009",
+    "publicKey": "./keys/exit.pub"
+  }
+}

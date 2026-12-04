@@ -1,0 +1,16 @@
+# Compiled binaries
+sealpipe
+sealpipe.exe
+sealpipe-proxy
+sealpipe-proxy.exe
+bin/
+dist/
+
+# Local keys and runtime configs
+*.key
+*.pub
+authorized_keys
+*.sock
+config.local.json*
+wintun.dll
+.DS_Store

@@ -1,0 +1,9 @@
+{
+  // Sample relay node configuration
+  "role": "relay",
+  "mode": "both",
+  "listen": "0.0.0.0:5001",
+  "key": "./keys/relay1.key",
+  "auth": "./keys/authorized_keys",
+  "fallback": "127.0.0.1:8081"
+}
