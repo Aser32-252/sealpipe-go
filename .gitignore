@@ -1,10 +1,13 @@
-# Compiled binaries
+# Compiled binaries and dirs
 /sealpipe
 /sealpipe.exe
 /sealpipe-proxy
 /sealpipe-proxy.exe
+*.pkg.tar.*
 /bin/
 /dist/
+/src/
+/pkg/
 
 # Local keys and runtime configs
 *.key
