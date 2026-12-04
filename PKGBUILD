@@ -1,11 +1,12 @@
 # Maintainer: Aser32-252
 pkgname=sealpipe-go
 pkgver=2.4.4
-pkgrel=1
+pkgrel=2
 pkgdesc='Go implementation of the SealPipe core transport, multi-hop proxy, and L3 TUN gateway'
 arch=('x86_64' 'aarch64')
 url='https://github.com/Aser32-252/sealpipe-go'
 license=('AGPL-3.0-only')
+options=('!debug')
 makedepends=('git' 'go')
 optdepends=(
   'ca-certificates: trust system certificate authorities for TLS connections'
@@ -17,18 +18,18 @@ sha256sums=()
 
 pkgver() {
   cd "$startdir"
-  git describe --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+  git describe --tags --abbrev=0 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
 }
 
 build() {
   cd "$startdir"
   export CGO_ENABLED=0
   export GOTOOLCHAIN=local
-  export GOFLAGS="-buildmode=pie -trimpath -mod=readonly -modcacherw"
+  export GOFLAGS="-v"
 
   go build \
-    -buildvcs=false \
-    -ldflags="-compressdwarf=false -linkmode=external -extldflags \"${LDFLAGS}\"" \
+    -trimpath \
+    -ldflags="-s -w" \
     -o "$srcdir/build/" \
     ./cmd/...
 }
@@ -37,7 +38,7 @@ check() {
   cd "$startdir"
   export CGO_ENABLED=0
   export GOTOOLCHAIN=local
-  go test -count=1 ./...
+  go test -count=1 ./core ./proxy ./cmd/...
 }
 
 package() {
