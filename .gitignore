@@ -1,10 +1,10 @@
 # Compiled binaries
-sealpipe
-sealpipe.exe
-sealpipe-proxy
-sealpipe-proxy.exe
-bin/
-dist/
+/sealpipe
+/sealpipe.exe
+/sealpipe-proxy
+/sealpipe-proxy.exe
+/bin/
+/dist/
 
 # Local keys and runtime configs
 *.key
