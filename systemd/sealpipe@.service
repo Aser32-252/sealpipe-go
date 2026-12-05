@@ -1,0 +1,16 @@
+[Unit]
+Description=SealPipe Proxy (%i)
+Documentation=https://github.com/Aser32-252/sealpipe-go
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+
+ExecStart=/usr/bin/sealpipe-proxy -c /etc/sealpipe/%i.jsonc
+
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

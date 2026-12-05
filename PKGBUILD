@@ -51,6 +51,8 @@ package() {
 
   install -dm755 "$pkgdir/etc/sealpipe"
   install -Dm644 examples/proxy.jsonc "$pkgdir/etc/sealpipe/proxy.jsonc.example"
+  install -Dm644 examples/exit.jsonc "$pkgdir/etc/sealpipe/exit.jsonc.example"
+  install -Dm644 examples/client.jsonc "$pkgdir/etc/sealpipe/client.jsonc.example"
 
   install -Dm644 "$startdir/files/sealpipe-proxy@.service" \
     "$pkgdir/usr/lib/systemd/system/sealpipe-proxy@.service"
