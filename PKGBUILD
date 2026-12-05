@@ -54,8 +54,8 @@ package() {
   install -Dm644 examples/exit.jsonc "$pkgdir/etc/sealpipe/exit.jsonc.example"
   install -Dm644 examples/client.jsonc "$pkgdir/etc/sealpipe/client.jsonc.example"
 
-  install -Dm644 "$startdir/systemd/sealpipe-proxy@.service" \
-    "$pkgdir/usr/lib/systemd/system/sealpipe-proxy@.service"
+  install -Dm644 "$startdir/systemd/sealpipe@.service" \
+    "$pkgdir/usr/lib/systemd/system/sealpipe@.service"
 
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
