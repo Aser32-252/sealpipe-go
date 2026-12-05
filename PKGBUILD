@@ -50,7 +50,7 @@ package() {
   install -Dm755 "$srcdir/build/sealpipe-proxy" "$pkgdir/usr/bin/sealpipe-proxy"
 
   install -dm755 "$pkgdir/etc/sealpipe"
-  install -Dm644 examples/proxy.jsonc "$pkgdir/etc/sealpipe/proxy.jsonc.example"
+  install -Dm644 examples/relay.jsonc "$pkgdir/etc/sealpipe/relay.jsonc.example"
   install -Dm644 examples/exit.jsonc "$pkgdir/etc/sealpipe/exit.jsonc.example"
   install -Dm644 examples/client.jsonc "$pkgdir/etc/sealpipe/client.jsonc.example"
 
