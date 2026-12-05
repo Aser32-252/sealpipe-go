@@ -1,7 +1,7 @@
 # Maintainer: Aser32-252
 pkgname=sealpipe-go
-pkgver=2.4.4
-pkgrel=2
+pkgver=2.4.5
+pkgrel=1
 pkgdesc='Go implementation of the SealPipe core transport, multi-hop proxy, and L3 TUN gateway'
 arch=('x86_64' 'aarch64')
 url='https://github.com/Aser32-252/sealpipe-go'
