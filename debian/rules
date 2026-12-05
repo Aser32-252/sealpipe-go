@@ -1,0 +1,46 @@
+#!/usr/bin/make -f
+
+export CGO_ENABLED=0
+export GOTOOLCHAIN=local
+export GOPROXY=off
+
+PKGDIR := $(CURDIR)/debian/sealpipe-go
+BUILDDIR := $(CURDIR)/debian/_build
+
+%:
+	@echo "Use: build, clean, binary"
+
+clean:
+	rm -rf $(PKGDIR) $(BUILDDIR) debian/files
+
+build:
+	mkdir -p $(BUILDDIR)
+	go build -trimpath -buildvcs=false -ldflags="-s -w" -o $(BUILDDIR)/ ./cmd/...
+
+test:
+	go test -count=1 ./core ./proxy ./cmd/...
+
+install: build
+	rm -rf $(PKGDIR)
+	install -d $(PKGDIR)/DEBIAN
+	install -dm755 $(PKGDIR)/usr/bin
+	install -Dm755 $(BUILDDIR)/sealpipe $(PKGDIR)/usr/bin/sealpipe
+	install -Dm755 $(BUILDDIR)/sealpipe-proxy $(PKGDIR)/usr/bin/sealpipe-proxy
+
+	install -dm755 $(PKGDIR)/etc/sealpipe
+	install -Dm644 examples/relay.jsonc $(PKGDIR)/etc/sealpipe/relay.jsonc.example
+	install -Dm644 examples/exit.jsonc $(PKGDIR)/etc/sealpipe/exit.jsonc.example
+	install -Dm644 examples/client.jsonc $(PKGDIR)/etc/sealpipe/client.jsonc.example
+
+	install -Dm644 systemd/sealpipe@.service \
+		$(PKGDIR)/usr/lib/systemd/system/sealpipe@.service
+
+	install -Dm644 README.md $(PKGDIR)/usr/share/doc/sealpipe-go/README.md
+	install -Dm644 LICENSE $(PKGDIR)/usr/share/licenses/sealpipe-go/LICENSE
+
+	install -d $(PKGDIR)/usr/share/doc/sealpipe-go/examples
+	install -m644 examples/*.jsonc $(PKGDIR)/usr/share/doc/sealpipe-go/examples/
+
+binary: install
+	dpkg-gencontrol -P$(PKGDIR)
+	dpkg-deb --build --root-owner-group $(PKGDIR) ..

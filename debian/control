@@ -1,0 +1,14 @@
+Source: sealpipe-go
+Section: net
+Priority: optional
+Maintainer: Aser32-252 <56496631+Aser32-252@users.noreply.github.com>
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+Homepage: https://github.com/Aser32-252/sealpipe-go
+
+Package: sealpipe-go
+Architecture: amd64 arm64
+Depends: ca-certificates, iproute2, systemd
+Description: Go implementation of the SealPipe core transport, multi-hop proxy, and L3 TUN gateway
+ Multi-hop proxy and L3 TUN gateway written in Go with zero external
+ runtime dependencies.

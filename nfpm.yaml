@@ -1,0 +1,46 @@
+name: sealpipe-go
+arch: "${ARCH}"
+platform: linux
+version: "${VERSION}"
+section: net
+priority: optional
+maintainer: "Aser32-252 <aser32-252@users.noreply.github.com>"
+description: "Go implementation of the SealPipe core transport, multi-hop proxy, and L3 TUN gateway"
+homepage: "https://github.com/Aser32-252/sealpipe-go"
+license: "AGPL-3.0-only"
+
+depends:
+  - ca-certificates
+  - iproute2
+  - systemd
+
+contents:
+  - src: "./stage/pkg/sealpipe"
+    dst: "/usr/bin/sealpipe"
+    file_info:
+      mode: 0755
+  - src: "./stage/pkg/sealpipe-proxy"
+    dst: "/usr/bin/sealpipe-proxy"
+    file_info:
+      mode: 0755
+  - src: "./systemd/sealpipe@.service"
+    dst: "/usr/lib/systemd/system/sealpipe@.service"
+    file_info:
+      mode: 0644
+  - src: "./README.md"
+    dst: "/usr/share/doc/sealpipe-go/README.md"
+    file_info:
+      mode: 0644
+  - src: "./LICENSE"
+    dst: "/usr/share/licenses/sealpipe-go/LICENSE"
+    file_info:
+      mode: 0644
+  - src: "./examples/client.jsonc"
+    dst: "/etc/sealpipe/client.jsonc.example"
+    type: config
+  - src: "./examples/exit.jsonc"
+    dst: "/etc/sealpipe/exit.jsonc.example"
+    type: config
+  - src: "./examples/relay.jsonc"
+    dst: "/etc/sealpipe/relay.jsonc.example"
+    type: config

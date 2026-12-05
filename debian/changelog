@@ -1,0 +1,17 @@
+sealpipe-go (2.4.4) stable; urgency=medium
+
+  * Initial packaging for sealpipe and sealpipe-proxy.
+
+ -- Aser32-252 <aser32-252@users.noreply.github.com>  Fri, 04 Dec 2026 00:00:00 +0000
+
+sealpipe-go (2.4.4) stable; urgency=medium
+
+  * Add Arch packaging and Gentoo overlay
+
+ -- Aser32-252 <aser32-252@users.noreply.github.com>  Fri, 04 Dec 2026 00:00:00 +0000
+
+sealpipe-go (2.4.4) stable; urgency=medium
+
+  * Add Debian and RHEL packaging
+
+ -- Aser32-252 <aser32-252@users.noreply.github.com>  Fri, 04 Dec 2026 00:00:00 +0000
