@@ -198,6 +198,7 @@ type ProxyRoleConfig struct {
 	Open        *bool
 	Next        *HopEntrySpec
 	UDP         *bool
+	DenyPrivate *bool
 	DNSServers  string
 	Pool        *int
 	Mux         *bool
@@ -276,6 +277,9 @@ func LoadProxyRoleConfig(configPath string) (*ProxyRoleConfig, error) {
 		}
 		if b, ok := asBoolPtr(cfg["udp"]); ok {
 			out.UDP = b
+		}
+		if b, ok := asBoolPtr(cfg["denyPrivate"]); ok {
+			out.DenyPrivate = b
 		}
 		out.DNSServers = parseDNSServersField(cfg["dnsServers"], cfg["dns"])
 		out.Tun = parseTunSection(cfg["tun"], baseDir)

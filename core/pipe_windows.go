@@ -17,6 +17,7 @@ import (
 
 var (
 	modkernel32             = syscall.NewLazyDLL("kernel32.dll")
+	modadvapi32             = syscall.NewLazyDLL("advapi32.dll")
 	procCreateNamedPipeW    = modkernel32.NewProc("CreateNamedPipeW")
 	procConnectNamedPipe    = modkernel32.NewProc("ConnectNamedPipe")
 	procDisconnectNamedPipe = modkernel32.NewProc("DisconnectNamedPipe")
@@ -24,20 +25,67 @@ var (
 	procCreateEventW        = modkernel32.NewProc("CreateEventW")
 	procGetOverlappedResult = modkernel32.NewProc("GetOverlappedResult")
 	procCancelIoEx          = modkernel32.NewProc("CancelIoEx")
+	procConvertStringSDToSD = modadvapi32.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
 )
 
 const (
-	pipeAccessDuplex       = 0x00000003
-	fileFlagOverlapped     = 0x40000000
-	pipeTypeByte           = 0x00000000
-	pipeWait               = 0x00000000
-	pipeUnlimitedInstances = 255
-	errorPipeConnected     = 535
-	errorPipeBusy          = 231
-	errorBrokenPipe        = 109
-	errorNoData            = 232
-	errorIOIncomplete      = 996
+	pipeAccessDuplex          = 0x00000003
+	fileFlagOverlapped        = 0x40000000
+	fileFlagFirstPipeInstance = 0x00080000
+	pipeTypeByte              = 0x00000000
+	pipeWait                  = 0x00000000
+	pipeUnlimitedInstances    = 255
+	sddlRevision1             = 1
+	errorPipeConnected        = 535
+	errorPipeBusy             = 231
+	errorBrokenPipe           = 109
+	errorNoData               = 232
+	errorIOIncomplete         = 996
 )
+
+type winSecurityAttributes struct {
+	nLength              uint32
+	lpSecurityDescriptor uintptr
+	bInheritHandle       uint32
+}
+
+func cancelAndWaitOverlapped(h syscall.Handle, ov *syscall.Overlapped) {
+	_, _, _ = procCancelIoEx.Call(uintptr(h), uintptr(unsafe.Pointer(ov)))
+	var cancelled uint32
+	_, _, _ = procGetOverlappedResult.Call(
+		uintptr(h),
+		uintptr(unsafe.Pointer(ov)),
+		uintptr(unsafe.Pointer(&cancelled)),
+		1,
+	)
+}
+
+func buildOwnerPipeSecurityDescriptor() (uintptr, error) {
+	sddl := "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)"
+	if tok, err := syscall.OpenCurrentProcessToken(); err == nil {
+		defer tok.Close()
+		if tu, uerr := tok.GetTokenUser(); uerr == nil && tu != nil && tu.User.Sid != nil {
+			if sidStr, serr := tu.User.Sid.String(); serr == nil && sidStr != "" {
+				sddl = fmt.Sprintf("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;%s)", sidStr)
+			}
+		}
+	}
+	sddl16, err := syscall.UTF16PtrFromString(sddl)
+	if err != nil {
+		return 0, err
+	}
+	var sdPtr uintptr
+	r0, _, e1 := procConvertStringSDToSD.Call(
+		uintptr(unsafe.Pointer(sddl16)),
+		sddlRevision1,
+		uintptr(unsafe.Pointer(&sdPtr)),
+		0,
+	)
+	if r0 == 0 || sdPtr == 0 {
+		return 0, fmt.Errorf("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: %w", e1)
+	}
+	return sdPtr, nil
+}
 
 func isWindowsNamedPipePath(p string) bool {
 	return strings.HasPrefix(p, `\\.\pipe\`) || strings.HasPrefix(p, `//./pipe/`)
@@ -109,7 +157,7 @@ func (c *winPipeConn) Read(b []byte) (int, error) {
 	if !dl.IsZero() {
 		rem := time.Until(dl)
 		if rem <= 0 {
-			_, _, _ = procCancelIoEx.Call(uintptr(c.handle), uintptr(unsafe.Pointer(&ov)))
+			cancelAndWaitOverlapped(c.handle, &ov)
 			return 0, context.DeadlineExceeded
 		}
 		waitMs = uint32(rem.Milliseconds())
@@ -120,11 +168,11 @@ func (c *winPipeConn) Read(b []byte) (int, error) {
 
 	s, werr := syscall.WaitForSingleObject(ev, waitMs)
 	if werr != nil {
-		_, _, _ = procCancelIoEx.Call(uintptr(c.handle), uintptr(unsafe.Pointer(&ov)))
+		cancelAndWaitOverlapped(c.handle, &ov)
 		return 0, werr
 	}
 	if s == syscall.WAIT_TIMEOUT {
-		_, _, _ = procCancelIoEx.Call(uintptr(c.handle), uintptr(unsafe.Pointer(&ov)))
+		cancelAndWaitOverlapped(c.handle, &ov)
 		return 0, context.DeadlineExceeded
 	}
 
@@ -177,7 +225,7 @@ func (c *winPipeConn) Write(b []byte) (int, error) {
 	if !dl.IsZero() {
 		rem := time.Until(dl)
 		if rem <= 0 {
-			_, _, _ = procCancelIoEx.Call(uintptr(c.handle), uintptr(unsafe.Pointer(&ov)))
+			cancelAndWaitOverlapped(c.handle, &ov)
 			return 0, context.DeadlineExceeded
 		}
 		waitMs = uint32(rem.Milliseconds())
@@ -188,11 +236,11 @@ func (c *winPipeConn) Write(b []byte) (int, error) {
 
 	s, werr := syscall.WaitForSingleObject(ev, waitMs)
 	if werr != nil {
-		_, _, _ = procCancelIoEx.Call(uintptr(c.handle), uintptr(unsafe.Pointer(&ov)))
+		cancelAndWaitOverlapped(c.handle, &ov)
 		return 0, werr
 	}
 	if s == syscall.WAIT_TIMEOUT {
-		_, _, _ = procCancelIoEx.Call(uintptr(c.handle), uintptr(unsafe.Pointer(&ov)))
+		cancelAndWaitOverlapped(c.handle, &ov)
 		return 0, context.DeadlineExceeded
 	}
 
@@ -285,20 +333,35 @@ type winPipeListener struct {
 	closeOnce sync.Once
 }
 
-func createServerPipeInstance(path string) (syscall.Handle, error) {
+func createServerPipeInstance(path string, firstInstance bool) (syscall.Handle, error) {
 	p16, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
 		return syscall.InvalidHandle, err
 	}
+	sdPtr, err := buildOwnerPipeSecurityDescriptor()
+	if err != nil {
+		return syscall.InvalidHandle, err
+	}
+	defer syscall.LocalFree(syscall.Handle(sdPtr))
+
+	sa := winSecurityAttributes{
+		nLength:              uint32(unsafe.Sizeof(winSecurityAttributes{})),
+		lpSecurityDescriptor: sdPtr,
+	}
+	openMode := uintptr(pipeAccessDuplex | fileFlagOverlapped)
+	if firstInstance {
+		openMode |= fileFlagFirstPipeInstance
+	}
+
 	r0, _, e1 := procCreateNamedPipeW.Call(
 		uintptr(unsafe.Pointer(p16)),
-		pipeAccessDuplex|fileFlagOverlapped,
+		openMode,
 		pipeTypeByte|pipeWait,
 		pipeUnlimitedInstances,
 		65536,
 		65536,
 		0,
-		0,
+		uintptr(unsafe.Pointer(&sa)),
 	)
 	h := syscall.Handle(r0)
 	if h == syscall.InvalidHandle {
@@ -309,7 +372,7 @@ func createServerPipeInstance(path string) (syscall.Handle, error) {
 
 func listenWindowsNamedPipe(path string) (net.Listener, error) {
 	norm := strings.ReplaceAll(path, "/", `\`)
-	first, err := createServerPipeInstance(norm)
+	first, err := createServerPipeInstance(norm, true)
 	if err != nil {
 		return nil, fmt.Errorf("listen named pipe %s: %w", norm, err)
 	}
@@ -325,7 +388,7 @@ func (l *winPipeListener) Accept() (net.Conn, error) {
 	h := l.currPipe
 	if h == syscall.InvalidHandle {
 		var err error
-		h, err = createServerPipeInstance(l.path)
+		h, err = createServerPipeInstance(l.path, false)
 		if err != nil {
 			l.mu.Unlock()
 			return nil, err
@@ -349,6 +412,7 @@ func (l *winPipeListener) Accept() (net.Conn, error) {
 			// Client already connected between CreateNamedPipeW and ConnectNamedPipe
 		case errors.Is(e1, syscall.ERROR_IO_PENDING):
 			if _, werr := syscall.WaitForSingleObject(ev, syscall.INFINITE); werr != nil {
+				cancelAndWaitOverlapped(h, &ov)
 				return nil, werr
 			}
 			var dummy uint32
@@ -379,7 +443,7 @@ func (l *winPipeListener) Accept() (net.Conn, error) {
 		_ = syscall.CloseHandle(h)
 		return nil, net.ErrClosed
 	}
-	next, nextErr := createServerPipeInstance(l.path)
+	next, nextErr := createServerPipeInstance(l.path, false)
 	if nextErr == nil {
 		l.currPipe = next
 	} else {

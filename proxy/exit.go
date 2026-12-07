@@ -198,6 +198,7 @@ type ExitServerOptions struct {
 	ConnectTimeout time.Duration
 	UDPIdleTimeout time.Duration
 	AllowUDP       bool
+	DenyPrivate    bool
 	AllowTarget    func(host string, port int, proto string) bool
 	TunGateway     ExitTunGateway
 	DNSServers     string
@@ -227,9 +228,55 @@ func (s *ExitServer) Close() error {
 	return err
 }
 
-func dialExitTarget(ctx context.Context, host string, port int, timeout time.Duration, resolver *ExitHostResolver) (net.Conn, error) {
+// IsPrivateOrInternalIP reports whether ip falls into loopback, RFC1918/ULA,
+// link-local/IMDS, CGNAT, multicast, unspecified, or reserved address space.
+func IsPrivateOrInternalIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// 0.0.0.0/8 ("this network")
+		if v4[0] == 0 {
+			return true
+		}
+		// 100.64.0.0/10 (CGNAT / RFC 6598)
+		if v4[0] == 100 && (v4[1]&0xc0) == 64 {
+			return true
+		}
+		// 198.18.0.0/15 (benchmarking / RFC 2544)
+		if v4[0] == 198 && (v4[1]&0xfe) == 18 {
+			return true
+		}
+		// 240.0.0.0/4 (reserved & broadcast 255.255.255.255)
+		if v4[0] >= 240 {
+			return true
+		}
+	}
+	return false
+}
+
+func isPrivateOrInternalHost(host string) bool {
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return IsPrivateOrInternalIP(ip)
+	}
+	return false
+}
+
+func dialExitTarget(ctx context.Context, host string, port int, timeout time.Duration, resolver *ExitHostResolver, denyPrivate bool) (net.Conn, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	if denyPrivate && isPrivateOrInternalHost(host) {
+		return nil, fmt.Errorf("target %s:%d denied by private-network policy", host, port)
+	}
 
 	resolvedHost := host
 	if resolver != nil {
@@ -238,6 +285,11 @@ func dialExitTarget(ctx context.Context, host string, port int, timeout time.Dur
 			return nil, err
 		}
 		resolvedHost = addr
+	}
+	if denyPrivate {
+		if ip := net.ParseIP(resolvedHost); ip != nil && IsPrivateOrInternalIP(ip) {
+			return nil, fmt.Errorf("resolved target %s (%s:%d) denied by private-network policy", resolvedHost, host, port)
+		}
 	}
 	var d net.Dialer
 	conn, err := d.DialContext(dialCtx, "tcp", net.JoinHostPort(resolvedHost, strconv.Itoa(port)))
@@ -257,9 +309,11 @@ type exitUDPAssoc struct {
 	udp4           *net.UDPConn
 	udp6           *net.UDPConn
 	resolver       *ExitHostResolver
+	denyPrivate    bool
 	allowTarget    func(string, int, string) bool
 	onExitRequest  func(ExitRequestEvent)
 	peerInfo       ExitPeerInfo
+	dnsSem         chan struct{}
 	lastActiveNano atomic.Int64
 	loggedFirst    atomic.Bool
 	closed         atomic.Bool
@@ -271,6 +325,7 @@ func newExitUDPAssociation(
 	stream *core.MuxStream,
 	udpIdleTimeout time.Duration,
 	resolver *ExitHostResolver,
+	denyPrivate bool,
 	allowTarget func(string, int, string) bool,
 	onExitRequest func(ExitRequestEvent),
 	peerInfo ExitPeerInfo,
@@ -288,9 +343,11 @@ func newExitUDPAssociation(
 		udp4:          u4,
 		udp6:          u6,
 		resolver:      resolver,
+		denyPrivate:   denyPrivate,
 		allowTarget:   allowTarget,
 		onExitRequest: onExitRequest,
 		peerInfo:      peerInfo,
+		dnsSem:        make(chan struct{}, 32),
 	}
 	a.lastActiveNano.Store(time.Now().UnixNano())
 
@@ -341,9 +398,26 @@ func (a *exitUDPAssoc) readUDPLoop(sock *net.UDPConn) {
 			ipStr = v4.String()
 		}
 		pkt, perr := EncodeUDPPacket(ipStr, raddr.Port, buf[:n])
-		if perr == nil {
+		if perr == nil && len(pkt) <= 65536 {
 			_ = a.sess.SendDatagram(a.channelID, pkt)
 		}
+	}
+}
+
+func (a *exitUDPAssoc) sendToResolved(ip net.IP, isV6 bool, port int, data []byte) {
+	if ip == nil || a.closed.Load() {
+		return
+	}
+	if a.denyPrivate && IsPrivateOrInternalIP(ip) {
+		return
+	}
+	dst := &net.UDPAddr{IP: ip, Port: port}
+	if isV6 {
+		if a.udp6 != nil {
+			_, _ = a.udp6.WriteToUDP(data, dst)
+		}
+	} else {
+		_, _ = a.udp4.WriteToUDP(data, dst)
 	}
 }
 
@@ -353,6 +427,9 @@ func (a *exitUDPAssoc) HandleDatagram(payload []byte) {
 	}
 	dec, err := DecodeUDPPacket(payload)
 	if err != nil || dec.Host == "" || dec.Port < 1 || dec.Port > 65535 {
+		return
+	}
+	if a.denyPrivate && isPrivateOrInternalHost(dec.Host) {
 		return
 	}
 	if a.allowTarget != nil && !a.allowTarget(dec.Host, dec.Port, "udp") {
@@ -370,24 +447,28 @@ func (a *exitUDPAssoc) HandleDatagram(payload []byte) {
 		})
 	}
 
+	// Synchronous fast-path for literal IP targets (avoids spawning per-packet goroutines).
+	if ip := net.ParseIP(dec.Host); ip != nil {
+		isV6 := dec.Atyp == AtypIPv6 || (ip.To4() == nil && strings.Contains(dec.Host, ":"))
+		a.sendToResolved(ip, isV6, dec.Port, dec.Data)
+		return
+	}
+
+	// Bounded async DNS resolution for domain targets.
+	select {
+	case a.dnsSem <- struct{}{}:
+	default:
+		return
+	}
+	dataCopy := append([]byte(nil), dec.Data...)
 	go func(host string, port int, atyp byte, data []byte) {
+		defer func() { <-a.dnsSem }()
 		addr, isV6, rerr := a.resolver.Resolve(context.Background(), host, atyp)
 		if rerr != nil || a.closed.Load() {
 			return
 		}
-		ip := net.ParseIP(addr)
-		if ip == nil {
-			return
-		}
-		dst := &net.UDPAddr{IP: ip, Port: port}
-		if isV6 {
-			if a.udp6 != nil {
-				_, _ = a.udp6.WriteToUDP(data, dst)
-			}
-		} else {
-			_, _ = a.udp4.WriteToUDP(data, dst)
-		}
-	}(dec.Host, dec.Port, dec.Atyp, append([]byte(nil), dec.Data...))
+		a.sendToResolved(net.ParseIP(addr), isV6, port, data)
+	}(dec.Host, dec.Port, dec.Atyp, dataCopy)
 }
 
 func (a *exitUDPAssoc) Close() {
@@ -486,7 +567,7 @@ func StartExitServer(opts ExitServerOptions) (*ExitServer, error) {
 							reject("UDP forwarding is disabled on this exit server")
 							return
 						}
-						assoc, aerr := newExitUDPAssociation(muxSess, stream, udpIdleTimeout, resolver, opts.AllowTarget, opts.OnExitRequest, peerInfo)
+						assoc, aerr := newExitUDPAssociation(muxSess, stream, udpIdleTimeout, resolver, opts.DenyPrivate, opts.AllowTarget, opts.OnExitRequest, peerInfo)
 						if aerr != nil {
 							reject(aerr.Error())
 							return
@@ -546,6 +627,10 @@ func StartExitServer(opts ExitServerOptions) (*ExitServer, error) {
 							reject("Invalid target host/port")
 							return
 						}
+						if opts.DenyPrivate && isPrivateOrInternalHost(host) {
+							reject(fmt.Sprintf("Target %s:%d denied by private-network policy", host, port))
+							return
+						}
 						if opts.AllowTarget != nil && !opts.AllowTarget(host, port, "tcp") {
 							reject(fmt.Sprintf("Target %s:%d denied by exit policy", host, port))
 							return
@@ -560,7 +645,7 @@ func StartExitServer(opts ExitServerOptions) (*ExitServer, error) {
 								Target:          fmt.Sprintf("%s:%d", host, port),
 							})
 						}
-						targetSock, derr := dialExitTarget(context.Background(), host, port, connectTimeout, resolver)
+						targetSock, derr := dialExitTarget(context.Background(), host, port, connectTimeout, resolver, opts.DenyPrivate)
 						if derr != nil {
 							reject(derr.Error())
 							return
@@ -601,6 +686,10 @@ func StartExitServer(opts ExitServerOptions) (*ExitServer, error) {
 			SendControlError(innerTunnel, "Invalid target host/port")
 			return
 		}
+		if opts.DenyPrivate && isPrivateOrInternalHost(host) {
+			SendControlError(innerTunnel, fmt.Sprintf("Target %s:%d denied by private-network policy", host, port))
+			return
+		}
 		if opts.AllowTarget != nil && !opts.AllowTarget(host, port, "tcp") {
 			SendControlError(innerTunnel, fmt.Sprintf("Target %s:%d denied by exit policy", host, port))
 			return
@@ -615,7 +704,7 @@ func StartExitServer(opts ExitServerOptions) (*ExitServer, error) {
 			})
 		}
 
-		targetSock, derr := dialExitTarget(context.Background(), host, port, connectTimeout, resolver)
+		targetSock, derr := dialExitTarget(context.Background(), host, port, connectTimeout, resolver, opts.DenyPrivate)
 		if derr != nil {
 			SendControlError(innerTunnel, derr.Error())
 			return

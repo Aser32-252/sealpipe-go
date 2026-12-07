@@ -737,3 +737,92 @@ func TestNodeJSCrossImplementationInterop(t *testing.T) {
 		t.Fatalf("Direction B body mismatch: %q", string(body2))
 	}
 }
+
+func TestLocateWintunDLLIgnoresCWD(t *testing.T) {
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	fakeDLL := filepath.Join(tmpDir, "wintun.dll")
+	if err := os.WriteFile(fakeDLL, []byte("not-a-real-dll"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	t.Setenv("WINTUN_DLL_PATH", "")
+	found := LocateWintunDLL("")
+	if found == fakeDLL {
+		t.Fatalf("LocateWintunDLL must not load untrusted wintun.dll from CWD: %s", found)
+	}
+}
+
+func TestExitDenyPrivateTargets(t *testing.T) {
+	for _, tc := range []struct {
+		ip   string
+		want bool
+	}{
+		{"127.0.0.1", true},
+		{"::1", true},
+		{"10.0.0.1", true},
+		{"172.16.5.10", true},
+		{"192.168.1.1", true},
+		{"169.254.169.254", true},
+		{"100.64.0.1", true},
+		{"0.0.0.0", true},
+		{"1.1.1.1", false},
+		{"93.184.216.34", false},
+	} {
+		if got := IsPrivateOrInternalIP(net.ParseIP(tc.ip)); got != tc.want {
+			t.Fatalf("IsPrivateOrInternalIP(%s) = %v, want %v", tc.ip, got, tc.want)
+		}
+	}
+
+	targetLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer targetLn.Close()
+	targetPort := targetLn.Addr().(*net.TCPAddr).Port
+
+	cliID, _ := core.GenerateIdentity("cli")
+	exitID, _ := core.GenerateIdentity("exit")
+	exitPub, _ := core.ParseAuthorizedKeys(exitID.PublicKeyLine)
+
+	exitSrv, err := StartExitServer(ExitServerOptions{
+		Listen:         "127.0.0.1:0",
+		Key:            exitID,
+		AllowAnyClient: true,
+		AllowUDP:       true,
+		DenyPrivate:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exitSrv.Close()
+
+	pool, err := NewMuxCircuitPool(PoolOptions{
+		Key:      cliID,
+		Mode:     "onion",
+		Exit:     HopConfig{Endpoint: exitSrv.EndpointString(), PublicKeys: exitPub},
+		PoolSize: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	for _, blockedHost := range []string{"127.0.0.1", "localhost", "169.254.169.254", "10.0.0.1"} {
+		st, oerr := pool.OpenTargetStream(context.Background(), blockedHost, targetPort)
+		if oerr == nil {
+			_ = st.Close()
+			t.Fatalf("expected DenyPrivate exit to reject %s:%d", blockedHost, targetPort)
+		}
+		if !strings.Contains(strings.ToLower(oerr.Error()), "denied") {
+			t.Fatalf("unexpected error for blocked target %s: %v", blockedHost, oerr)
+		}
+	}
+}

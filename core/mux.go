@@ -586,6 +586,9 @@ func (s *MuxSession) writeFrame(frameType byte, streamID uint32, payload []byte)
 }
 
 func (s *MuxSession) SendDatagram(channelID uint32, payload []byte) error {
+	if len(payload) > 65536 {
+		return NewProtocolError("ERR_MUX_FRAME_TOO_LARGE", fmt.Sprintf("Mux datagram length %d exceeds 65536 limit", len(payload)))
+	}
 	return s.writeFrame(MuxDgram, channelID, payload)
 }
 

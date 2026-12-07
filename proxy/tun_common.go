@@ -150,7 +150,6 @@ func LocateWintunDLL(explicitPath string) string {
 	if exe, err := os.Executable(); err == nil {
 		exeDir = filepath.Dir(exe)
 	}
-	cwd, _ := os.Getwd()
 	sysRoot := os.Getenv("SystemRoot")
 
 	var candidates []string
@@ -159,12 +158,6 @@ func LocateWintunDLL(explicitPath string) string {
 	}
 	if envP := os.Getenv("WINTUN_DLL_PATH"); envP != "" {
 		candidates = append(candidates, envP)
-	}
-	if cwd != "" {
-		candidates = append(candidates,
-			filepath.Join(cwd, "wintun.dll"),
-			filepath.Join(cwd, "bin", archSubdir, "wintun.dll"),
-		)
 	}
 	if exeDir != "" {
 		candidates = append(candidates,

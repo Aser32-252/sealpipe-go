@@ -1,5 +1,5 @@
 Name:           sealpipe-go
-Version:        2.4.6
+Version:        2.4.7
 Release:        1%{?dist}
 Summary:        Go implementation of the SealPipe core transport, multi-hop proxy, and L3 TUN gateway
 
@@ -79,3 +79,5 @@ install -m0644 examples/*.jsonc %{buildroot}%{_docdir}/%{name}/examples/
 - Add Arch packaging and Gentoo overlay.
 * Fri Dec 04 2026 Aser32-252 - 2.4.6
 - Add Debian and RHEL packaging.
+* Mon Dec 07 2026 Aser32-252 - 2.4.7
+- Security hardening for Windows Wintun/Named Pipes, MuxDgram bounds, and exit --deny-private.

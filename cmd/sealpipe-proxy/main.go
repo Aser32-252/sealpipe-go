@@ -58,6 +58,7 @@ Options (exit):
   -a, --auth <file>        Authorized keys (client.pub for onion, last-relay.pub for ptp)
       --open               Allow any valid Ed25519 peer without whitelist
       --no-udp             Disable multiplexed UDP forwarding on exit
+      --deny-private       Block exit connections to loopback, RFC1918, link-local/IMDS, and reserved IPs
       --dns-server <list>  Upstream resolvers for exit lookups (e.g. 1.1.1.1,9.9.9.9; default: system)
       --tun <ifname>       Enable Linux L3 TUN gateway interface (e.g. sp0)
       --tun-cidr <cidr>    Exit TUN gateway IP & client pool (default: 10.99.0.1/24)
@@ -396,6 +397,7 @@ func runExit(argv []string, preloaded *proxy.ProxyRoleConfig) {
 		{name: "auth", short: "a"},
 		{name: "open", isBool: true},
 		{name: "no-udp", isBool: true},
+		{name: "deny-private", isBool: true},
 		{name: "dns-server"},
 		{name: "tun"},
 		{name: "tun-cidr"},
@@ -456,6 +458,10 @@ func runExit(argv []string, preloaded *proxy.ProxyRoleConfig) {
 	}
 	if pf.bools["no-udp"] {
 		allowUDP = false
+	}
+	denyPrivate := cfg.DenyPrivate != nil && *cfg.DenyPrivate
+	if pf.set["deny-private"] {
+		denyPrivate = pf.bools["deny-private"]
 	}
 	dnsServers := cfg.DNSServers
 	if pf.set["dns-server"] {
@@ -570,6 +576,7 @@ func runExit(argv []string, preloaded *proxy.ProxyRoleConfig) {
 		AuthorizedKeys: authMap,
 		AllowAnyClient: allowOpen,
 		AllowUDP:       allowUDP,
+		DenyPrivate:    denyPrivate,
 		TunGateway:     tunGW,
 		DNSServers:     dnsServers,
 		TLSCert:        tlsCert,

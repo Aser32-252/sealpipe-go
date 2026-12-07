@@ -18,16 +18,97 @@ import (
 var (
 	modK32Tun                 = syscall.NewLazyDLL("kernel32.dll")
 	modNtdllTun               = syscall.NewLazyDLL("ntdll.dll")
+	modWintrustTun            = syscall.NewLazyDLL("wintrust.dll")
 	procCreateEventWTun       = modK32Tun.NewProc("CreateEventW")
 	procSetEventTun           = modK32Tun.NewProc("SetEvent")
 	procWaitForMultipleObject = modK32Tun.NewProc("WaitForMultipleObjects")
 	procRtlMoveMemory         = modNtdllTun.NewProc("RtlMoveMemory")
+	procWinVerifyTrust        = modWintrustTun.NewProc("WinVerifyTrust")
 )
 
 const (
-	wintunRingCapacity  = 0x400000 // 4 MiB ring buffer
-	errorNoMoreItemsWin = 259
+	wintunRingCapacity        = 0x400000 // 4 MiB ring buffer
+	errorNoMoreItemsWin       = 259
+	wtdUINone                 = 2
+	wtdRevokeNone             = 0
+	wtdChoiceFile             = 1
+	wtdStateActionVerify      = 1
+	wtdStateActionClose       = 2
+	wtdCacheOnlyURLRetrieval  = 0x00001000
 )
+
+type winTrustGUID struct {
+	Data1 uint32
+	Data2 uint16
+	Data3 uint16
+	Data4 [8]byte
+}
+
+type winTrustFileInfo struct {
+	cbStruct       uint32
+	pcwszFilePath  *uint16
+	hFile          syscall.Handle
+	pgKnownSubject *winTrustGUID
+}
+
+type winTrustData struct {
+	cbStruct            uint32
+	pPolicyCallbackData uintptr
+	pSIPClientData      uintptr
+	dwUIChoice          uint32
+	fdwRevocationChecks uint32
+	dwUnionChoice       uint32
+	pFile               *winTrustFileInfo
+	dwStateAction       uint32
+	hWVTStateData       syscall.Handle
+	pwszURLReference    *uint16
+	dwProvFlags         uint32
+	dwUIContext         uint32
+	pSignatureSettings  uintptr
+}
+
+var winTrustActionGenericVerifyV2 = winTrustGUID{
+	Data1: 0x00AAC56B,
+	Data2: 0xCD44,
+	Data3: 0x11d0,
+	Data4: [8]byte{0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE},
+}
+
+func verifyAuthenticodeSignature(filePath string) error {
+	path16, err := syscall.UTF16PtrFromString(filePath)
+	if err != nil {
+		return err
+	}
+	fileInfo := winTrustFileInfo{
+		cbStruct:      uint32(unsafe.Sizeof(winTrustFileInfo{})),
+		pcwszFilePath: path16,
+	}
+	trustData := winTrustData{
+		cbStruct:            uint32(unsafe.Sizeof(winTrustData{})),
+		dwUIChoice:          wtdUINone,
+		fdwRevocationChecks: wtdRevokeNone,
+		dwUnionChoice:       wtdChoiceFile,
+		pFile:               &fileInfo,
+		dwStateAction:       wtdStateActionVerify,
+		dwProvFlags:         wtdCacheOnlyURLRetrieval,
+	}
+	actionID := winTrustActionGenericVerifyV2
+	r0, _, _ := procWinVerifyTrust.Call(
+		0,
+		uintptr(unsafe.Pointer(&actionID)),
+		uintptr(unsafe.Pointer(&trustData)),
+	)
+	trustData.dwStateAction = wtdStateActionClose
+	_, _, _ = procWinVerifyTrust.Call(
+		0,
+		uintptr(unsafe.Pointer(&actionID)),
+		uintptr(unsafe.Pointer(&trustData)),
+	)
+	if r0 != 0 {
+		return fmt.Errorf("Authenticode signature verification failed for %q (WinVerifyTrust=0x%08x); download the official signed wintun.dll from https://www.wintun.net/", filePath, uint32(r0))
+	}
+	return nil
+}
 
 type windowsTunDevice struct {
 	name       string
@@ -61,6 +142,10 @@ func openNativeTunDevice(ifname string, wintunDLL string, onPacket func([]byte))
 
 	if strings.TrimSpace(ifname) == "" {
 		ifname = "sp0"
+	}
+
+	if err := verifyAuthenticodeSignature(dllPath); err != nil {
+		return nil, err
 	}
 
 	dll := syscall.NewLazyDLL(dllPath)

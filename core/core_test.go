@@ -303,3 +303,23 @@ func TestTunnelTransportsMuxRekeyAndFallback(t *testing.T) {
 		t.Fatalf("unix socket reply mismatch: %q (%v)", string(unixReply), err)
 	}
 }
+
+func TestSendDatagramRejectsOversizedPayload(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	s1 := NewMuxSession(c1, MuxSessionOptions{Initiator: true})
+	defer s1.Close()
+	s2 := NewMuxSession(c2, MuxSessionOptions{Initiator: false})
+	defer s2.Close()
+
+	oversized := make([]byte, 65537)
+	err := s1.SendDatagram(1, oversized)
+	if err == nil || !HasErrorCode(err, "ERR_MUX_FRAME_TOO_LARGE") {
+		t.Fatalf("expected ERR_MUX_FRAME_TOO_LARGE for 65537B datagram, got: %v", err)
+	}
+	if s1.IsClosed() || s2.IsClosed() {
+		t.Fatal("oversized SendDatagram should fail locally without closing MuxSession")
+	}
+}

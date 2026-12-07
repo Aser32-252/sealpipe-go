@@ -1,17 +1,25 @@
+sealpipe-go (2.4.7) stable; urgency=high
+
+  * Harden Windows Wintun DLL loading (drop CWD search, verify Authenticode).
+  * Harden Windows Named Pipes (cancel+wait overlapped I/O, first-instance flag, owner/admin DACL).
+  * Enforce 65536-byte MuxDgram limit, bound UDP DNS goroutines, and add exit --deny-private.
+
+ -- Aser32-252 <aser32-252@users.noreply.github.com>  Mon, 07 Dec 2026 00:00:00 +0000
+
+sealpipe-go (2.4.6) stable; urgency=medium
+
+  * Add Debian and RHEL packaging.
+
+ -- Aser32-252 <aser32-252@users.noreply.github.com>  Fri, 04 Dec 2026 00:00:00 +0000
+
+sealpipe-go (2.4.5) stable; urgency=medium
+
+  * Add Arch packaging and Gentoo overlay.
+
+ -- Aser32-252 <aser32-252@users.noreply.github.com>  Fri, 04 Dec 2026 00:00:00 +0000
+
 sealpipe-go (2.4.4) stable; urgency=medium
 
   * Initial packaging for sealpipe and sealpipe-proxy.
-
- -- Aser32-252 <aser32-252@users.noreply.github.com>  Fri, 04 Dec 2026 00:00:00 +0000
-
-sealpipe-go (2.4.4) stable; urgency=medium
-
-  * Add Arch packaging and Gentoo overlay
-
- -- Aser32-252 <aser32-252@users.noreply.github.com>  Fri, 04 Dec 2026 00:00:00 +0000
-
-sealpipe-go (2.4.4) stable; urgency=medium
-
-  * Add Debian and RHEL packaging
 
  -- Aser32-252 <aser32-252@users.noreply.github.com>  Fri, 04 Dec 2026 00:00:00 +0000
