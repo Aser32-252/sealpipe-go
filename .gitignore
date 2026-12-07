@@ -8,6 +8,7 @@
 /dist/
 /src/
 /pkg/
+/debian/files
 
 # Local keys and runtime configs
 *.key

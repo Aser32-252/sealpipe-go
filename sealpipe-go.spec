@@ -53,13 +53,13 @@ install -dm0755 %{buildroot}%{_docdir}/%{name}/examples
 install -m0644 examples/*.jsonc %{buildroot}%{_docdir}/%{name}/examples/
 
 %post
-%systemd_post sealpipe-proxy@.service
+%systemd_post sealpipe@.service
 
 %preun
-%systemd_preun sealpipe-proxy@.service
+%systemd_preun sealpipe@.service
 
 %postun
-%systemd_postun_with_restart sealpipe-proxy@.service
+%systemd_postun_with_restart sealpipe@.service
 
 %files
 %license LICENSE

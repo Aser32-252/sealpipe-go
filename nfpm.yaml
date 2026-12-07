@@ -14,6 +14,13 @@ depends:
   - iproute2
   - systemd
 
+overrides:
+  rpm:
+    depends:
+      - ca-certificates
+      - iproute
+      - systemd
+
 contents:
   - src: "./stage/pkg/sealpipe"
     dst: "/usr/bin/sealpipe"
