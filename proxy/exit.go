@@ -228,8 +228,27 @@ func (s *ExitServer) Close() error {
 	return err
 }
 
+var deniedIPv6Prefixes = func() []*net.IPNet {
+	cidrs := []string{
+		"64:ff9b::/96",   // NAT64 well-known prefix (RFC 6052)
+		"64:ff9b:1::/48", // NAT64 local-use prefix (RFC 8215)
+		"::/96",          // Deprecated IPv4-compatible IPv6 (RFC 4291)
+		"2002::/16",      // 6to4 (RFC 3056)
+		"2001::/32",      // Teredo (RFC 4380)
+		"fec0::/10",      // Deprecated site-local (RFC 3879)
+		"100::/64",       // Discard-only (RFC 6666)
+	}
+	var out []*net.IPNet
+	for _, c := range cidrs {
+		if _, n, err := net.ParseCIDR(c); err == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}()
+
 // IsPrivateOrInternalIP reports whether ip falls into loopback, RFC1918/ULA,
-// link-local/IMDS, CGNAT, multicast, unspecified, or reserved address space.
+// link-local/IMDS, CGNAT, multicast, unspecified, IPv6 transition/embedded, or reserved address space.
 func IsPrivateOrInternalIP(ip net.IP) bool {
 	if ip == nil {
 		return true
@@ -253,6 +272,12 @@ func IsPrivateOrInternalIP(ip net.IP) bool {
 		}
 		// 240.0.0.0/4 (reserved & broadcast 255.255.255.255)
 		if v4[0] >= 240 {
+			return true
+		}
+		return false
+	}
+	for _, n := range deniedIPv6Prefixes {
+		if n.Contains(ip) {
 			return true
 		}
 	}
@@ -320,11 +345,14 @@ type exitUDPAssoc struct {
 	closeOnce      sync.Once
 }
 
+const maxUDPAssocsPerSession = 64
+
 func newExitUDPAssociation(
 	sess *core.MuxSession,
 	stream *core.MuxStream,
 	udpIdleTimeout time.Duration,
 	resolver *ExitHostResolver,
+	dnsSem chan struct{},
 	denyPrivate bool,
 	allowTarget func(string, int, string) bool,
 	onExitRequest func(ExitRequestEvent),
@@ -335,6 +363,9 @@ func newExitUDPAssociation(
 		return nil, err
 	}
 	u6, _ := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6zero, Port: 0})
+	if dnsSem == nil {
+		dnsSem = make(chan struct{}, 32)
+	}
 
 	a := &exitUDPAssoc{
 		sess:          sess,
@@ -347,7 +378,7 @@ func newExitUDPAssociation(
 		allowTarget:   allowTarget,
 		onExitRequest: onExitRequest,
 		peerInfo:      peerInfo,
-		dnsSem:        make(chan struct{}, 32),
+		dnsSem:        dnsSem,
 	}
 	a.lastActiveNano.Store(time.Now().UnixNano())
 
@@ -494,6 +525,12 @@ func StartExitServer(opts ExitServerOptions) (*ExitServer, error) {
 		udpIdleTimeout = 120 * time.Second
 	}
 	resolver := NewExitHostResolver(opts.DNSServers)
+	serverDNSSem := make(chan struct{}, 64)
+	if opts.DenyPrivate && opts.TunGateway != nil {
+		if dp, ok := opts.TunGateway.(interface{ SetDenyPrivate(bool) }); ok {
+			dp.SetDenyPrivate(true)
+		}
+	}
 
 	ts, err := core.ListenServer(core.ServerConfig{
 		Listen:         opts.Listen,
@@ -567,7 +604,14 @@ func StartExitServer(opts ExitServerOptions) (*ExitServer, error) {
 							reject("UDP forwarding is disabled on this exit server")
 							return
 						}
-						assoc, aerr := newExitUDPAssociation(muxSess, stream, udpIdleTimeout, resolver, opts.DenyPrivate, opts.AllowTarget, opts.OnExitRequest, peerInfo)
+						bindingsMu.RLock()
+						tooManyUDP := len(udpAssocs) >= maxUDPAssocsPerSession
+						bindingsMu.RUnlock()
+						if tooManyUDP {
+							reject("Max concurrent UDP associations exceeded")
+							return
+						}
+						assoc, aerr := newExitUDPAssociation(muxSess, stream, udpIdleTimeout, resolver, serverDNSSem, opts.DenyPrivate, opts.AllowTarget, opts.OnExitRequest, peerInfo)
 						if aerr != nil {
 							reject(aerr.Error())
 							return

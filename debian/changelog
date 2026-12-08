@@ -1,3 +1,11 @@
+sealpipe-go (2.4.8) stable; urgency=high
+
+  * Block local IPC (unix/pipe) and support --deny-private on dynamic relays.
+  * Validate remote TUN GatewayIP/ClientIP, filter dynamic DNS routes, and enforce --deny-private on L3 TUN and IPv6 transition prefixes.
+  * Fix FrameParser Stop/Push data race, MsgRekey(0) flood bypass, MuxSession stream limits, WebSocket Ping deadline/CRLF, DNS TxID/source validation, and Windows DLL/Named Pipe hardening.
+
+ -- Aser32-252 <aser32-252@users.noreply.github.com>  Tue, 08 Dec 2026 00:00:00 +0000
+
 sealpipe-go (2.4.7) stable; urgency=high
 
   * Harden Windows Wintun DLL loading (drop CWD search, verify Authenticode).

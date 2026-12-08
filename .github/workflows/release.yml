@@ -7,22 +7,40 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing tag to build and publish (e.g. v2.4.4)'
+        description: 'Existing tag to build and publish (e.g. v2.4.8)'
         required: false
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    name: Build & Publish Release
+  build:
+    name: Build & Package Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve_tag.outputs.tag }}
     steps:
+      - name: Resolve and validate release tag
+        id: resolve_tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)*$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ steps.resolve_tag.outputs.tag }}
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -40,10 +58,9 @@ jobs:
       - name: Cross-compile static release archives
         env:
           CGO_ENABLED: '0'
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ steps.resolve_tag.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           mkdir -p dist
 
           build_target() {
@@ -86,18 +103,25 @@ jobs:
           build_target darwin  arm64 ""  darwin-arm64
           build_target darwin  amd64 ""  darwin-amd64
 
-      - name: Install nFPM
+      - name: Install pinned nFPM (SHA-256 verified)
+        env:
+          NFPM_VERSION: '2.49.0'
+          NFPM_SHA256: '2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7'
         run: |
           set -euo pipefail
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/nfpm-bin"
+          curl -fsSL -o "$RUNNER_TEMP/nfpm.tar.gz" \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          echo "${NFPM_SHA256}  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP/nfpm-bin" nfpm
+          chmod +x "$RUNNER_TEMP/nfpm-bin/nfpm"
+          echo "$RUNNER_TEMP/nfpm-bin" >> "$GITHUB_PATH"
 
       - name: Package .deb, .rpm, and Arch packages
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ steps.resolve_tag.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           VERSION="${TAG#v}"
           export VERSION
           mkdir -p dist
@@ -132,13 +156,37 @@ jobs:
           (cd dist && sha256sum * > SHA256SUMS.txt)
           ls -lh dist/
 
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist/
+
+      - name: Verify checksums
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else

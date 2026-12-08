@@ -638,13 +638,44 @@ func executeDoHQuery(ctx context.Context, client *http.Client, upstreamURL strin
 
 // --- Tunnel Multiplexed UDP DNS Dispatcher ---
 
+func dnsResponseMatchesQuery(req, resp *ParsedDNSPacket) bool {
+	if resp == nil || resp.QR != 1 {
+		return false
+	}
+	if req != nil && req.Question != nil {
+		if resp.Question == nil ||
+			!strings.EqualFold(resp.Question.Name, req.Question.Name) ||
+			resp.Question.QType != req.Question.QType ||
+			resp.Question.QClass != req.Question.QClass {
+			return false
+		}
+	}
+	return true
+}
+
+func dnsHostMatches(expected, actual string) bool {
+	if strings.EqualFold(strings.TrimSpace(expected), strings.TrimSpace(actual)) {
+		return true
+	}
+	ip1 := net.ParseIP(strings.TrimSpace(expected))
+	ip2 := net.ParseIP(strings.TrimSpace(actual))
+	return ip1 != nil && ip2 != nil && ip1.Equal(ip2)
+}
+
+type pendingUDPQuery struct {
+	host string
+	port int
+	req  *ParsedDNSPacket
+	ch   chan []byte
+}
+
 type tunnelUDPDNSDispatcher struct {
 	pool    *MuxCircuitPool
 	timeout time.Duration
 
 	mu      sync.Mutex
 	assoc   *UDPAssociation
-	pending map[uint16]chan []byte
+	pending map[uint16]pendingUDPQuery
 	closed  atomic.Bool
 }
 
@@ -652,7 +683,7 @@ func newTunnelUDPDNSDispatcher(pool *MuxCircuitPool, timeout time.Duration) *tun
 	return &tunnelUDPDNSDispatcher{
 		pool:    pool,
 		timeout: timeout,
-		pending: make(map[uint16]chan []byte),
+		pending: make(map[uint16]pendingUDPQuery),
 	}
 }
 
@@ -670,16 +701,24 @@ func (d *tunnelUDPDNSDispatcher) ensureAssoc(ctx context.Context) (*UDPAssociati
 		if derr != nil || len(dec.Data) < 12 {
 			return
 		}
-		txID := binary.BigEndian.Uint16(dec.Data[0:2])
+		respParsed, perr := ParseDNSPacket(dec.Data)
+		if perr != nil || respParsed.QR != 1 {
+			return
+		}
+		txID := respParsed.ID
 		d.mu.Lock()
-		ch, ok := d.pending[txID]
+		pend, ok := d.pending[txID]
 		if ok {
-			delete(d.pending, txID)
+			if dec.Port != pend.port || !dnsHostMatches(pend.host, dec.Host) || !dnsResponseMatchesQuery(pend.req, respParsed) {
+				ok = false
+			} else {
+				delete(d.pending, txID)
+			}
 		}
 		d.mu.Unlock()
 		if ok {
 			select {
-			case ch <- append([]byte(nil), dec.Data...):
+			case pend.ch <- append([]byte(nil), dec.Data...):
 			default:
 			}
 		}
@@ -687,10 +726,10 @@ func (d *tunnelUDPDNSDispatcher) ensureAssoc(ctx context.Context) (*UDPAssociati
 		d.mu.Lock()
 		d.assoc = nil
 		pend := d.pending
-		d.pending = make(map[uint16]chan []byte)
+		d.pending = make(map[uint16]pendingUDPQuery)
 		d.mu.Unlock()
-		for _, ch := range pend {
-			close(ch)
+		for _, p := range pend {
+			close(p.ch)
 		}
 	})
 	if err != nil {
@@ -722,20 +761,35 @@ func (d *tunnelUDPDNSDispatcher) Query(ctx context.Context, host string, port in
 	}
 
 	origID := binary.BigEndian.Uint16(query[0:2])
+	reqParsed, _ := ParseDNSPacket(query)
 	var wireID uint16
+	found := false
 	respCh := make(chan []byte, 1)
 
 	d.mu.Lock()
 	for i := 0; i < 64; i++ {
 		var rb [2]byte
-		_, _ = rand.Read(rb[:])
+		if _, rerr := rand.Read(rb[:]); rerr != nil {
+			d.mu.Unlock()
+			return nil, rerr
+		}
 		cand := binary.BigEndian.Uint16(rb[:])
 		if _, busy := d.pending[cand]; !busy {
 			wireID = cand
+			found = true
 			break
 		}
 	}
-	d.pending[wireID] = respCh
+	if !found {
+		d.mu.Unlock()
+		return nil, errors.New("tunnel UDP DNS pending table full")
+	}
+	d.pending[wireID] = pendingUDPQuery{
+		host: host,
+		port: port,
+		req:  reqParsed,
+		ch:   respCh,
+	}
 	d.mu.Unlock()
 
 	outPkt := RewriteDNSTxID(query, wireID)
@@ -776,13 +830,13 @@ func (d *tunnelUDPDNSDispatcher) Close() {
 	a := d.assoc
 	d.assoc = nil
 	pend := d.pending
-	d.pending = make(map[uint16]chan []byte)
+	d.pending = make(map[uint16]pendingUDPQuery)
 	d.mu.Unlock()
 	if a != nil {
 		a.Close()
 	}
-	for _, ch := range pend {
-		close(ch)
+	for _, p := range pend {
+		close(p.ch)
 	}
 }
 
@@ -969,14 +1023,29 @@ func (r *DNSResolver) queryDirect(ctx context.Context, query []byte) ([]byte, er
 			_ = c.Close()
 			return nil, werr
 		}
+		reqParsed, _ := ParseDNSPacket(query)
 		var buf [65536]byte
-		n, rerr := c.Read(buf[:])
-		_ = c.Close()
-		if rerr != nil || n < 12 {
-			return nil, fmt.Errorf("direct UDP DNS failed: %w", rerr)
+		var resp []byte
+		var respParsed *ParsedDNSPacket
+		for {
+			n, rerr := c.Read(buf[:])
+			if rerr != nil {
+				_ = c.Close()
+				return nil, fmt.Errorf("direct UDP DNS failed: %w", rerr)
+			}
+			if n < 12 || binary.BigEndian.Uint16(buf[0:2]) != wireID {
+				continue
+			}
+			p, perr := ParseDNSPacket(buf[:n])
+			if perr != nil || !dnsResponseMatchesQuery(reqParsed, p) {
+				continue
+			}
+			resp = RewriteDNSTxID(buf[:n], origID)
+			respParsed = p
+			break
 		}
-		resp := RewriteDNSTxID(buf[:n], origID)
-		if parsed, perr := ParseDNSPacket(resp); perr == nil && parsed.TC == 1 {
+		_ = c.Close()
+		if respParsed != nil && respParsed.TC == 1 {
 			tc, terr := d.DialContext(ctx, "tcp", net.JoinHostPort(u.Host, strconv.Itoa(u.Port)))
 			if terr == nil {
 				if full, ferr := sendLengthPrefixedDNS(tc, query, r.opts.QueryTimeout); ferr == nil {
@@ -1071,7 +1140,7 @@ func (r *DNSResolver) ResolvePacket(ctx context.Context, query []byte) []byte {
 	cancel()
 
 	if qerr == nil {
-		if respParsed, perr := ParseDNSPacket(resp); perr == nil {
+		if respParsed, perr := ParseDNSPacket(resp); perr == nil && dnsResponseMatchesQuery(parsed, respParsed) {
 			if (respParsed.RCode == 0 || respParsed.RCode == 3) && respParsed.TC == 0 {
 				rawTTL := uint32(defaultNegTTLSec)
 				if respParsed.MinTTLSec != nil {
@@ -1235,6 +1304,7 @@ func StartLocalDNSProxy(opts LocalDNSProxyOptions) (*LocalDNSProxy, error) {
 	}
 
 	go func() {
+		udpSem := make(chan struct{}, 256)
 		var buf [65536]byte
 		for {
 			n, rinfo, rerr := udpConn.ReadFromUDP(buf[:])
@@ -1244,8 +1314,14 @@ func StartLocalDNSProxy(opts LocalDNSProxyOptions) (*LocalDNSProxy, error) {
 			if n < 12 || rinfo == nil {
 				continue
 			}
+			select {
+			case udpSem <- struct{}{}:
+			default:
+				continue
+			}
 			qCopy := append([]byte(nil), buf[:n]...)
 			go func(q []byte, dst *net.UDPAddr) {
+				defer func() { <-udpSem }()
 				maxUDP := 512
 				if p, perr := ParseDNSPacket(q); perr == nil && p.EDNSUDPSize > maxUDP {
 					maxUDP = p.EDNSUDPSize

@@ -15,6 +15,7 @@ type RelayServerOptions struct {
 	NextHop        *HopConfig
 	AuthorizedKeys core.AuthorizedKeysMap
 	AllowAnyClient bool
+	DenyPrivate    bool
 	ConnectTimeout time.Duration
 	TLSCert        string
 	TLSKey         string
@@ -109,6 +110,7 @@ func StartRelayServer(opts RelayServerOptions) (*core.TunnelServer, error) {
 			InTunnel:       inTunnel,
 			RelayIdentity:  opts.Key,
 			ConnectTimeout: connectTimeout,
+			DenyPrivate:    opts.DenyPrivate,
 			OnRelay:        opts.OnRelay,
 		}); rerr != nil {
 			SendControlError(inTunnel, rerr.Error())

@@ -556,6 +556,22 @@ func (p *MuxCircuitPool) OpenTunChannel(ctx context.Context, opts OpenTunChannel
 			_ = st.Close()
 			return nil, fmt.Errorf("malformed TUN configuration response from exit server: %w", jerr)
 		}
+		if cfg.ClientIP != "" {
+			u, uerr := IPv4ToUint32(cfg.ClientIP)
+			if uerr != nil {
+				_ = st.Close()
+				return nil, fmt.Errorf("invalid TUN clientIp from exit server: %w", uerr)
+			}
+			cfg.ClientIP = Uint32ToIPv4(u)
+		}
+		if cfg.GatewayIP != "" {
+			u, uerr := IPv4ToUint32(cfg.GatewayIP)
+			if uerr != nil {
+				_ = st.Close()
+				return nil, fmt.Errorf("invalid TUN gatewayIp from exit server: %w", uerr)
+			}
+			cfg.GatewayIP = Uint32ToIPv4(u)
+		}
 	}
 
 	slot.mu.Lock()

@@ -2,10 +2,8 @@
 
 package proxy
 
-import "syscall"
-
 var (
-	modWininet            = syscall.NewLazyDLL("wininet.dll")
+	modWininet            = newSystem32LazyDLL("wininet.dll")
 	procInternetSetOption = modWininet.NewProc("InternetSetOptionW")
 )
 

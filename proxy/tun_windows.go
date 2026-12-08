@@ -5,7 +5,10 @@ package proxy
 import (
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -17,14 +20,36 @@ import (
 
 var (
 	modK32Tun                 = syscall.NewLazyDLL("kernel32.dll")
-	modNtdllTun               = syscall.NewLazyDLL("ntdll.dll")
-	modWintrustTun            = syscall.NewLazyDLL("wintrust.dll")
+	procGetSystemDirectoryW   = modK32Tun.NewProc("GetSystemDirectoryW")
+	modNtdllTun               = newSystem32LazyDLL("ntdll.dll")
+	modWintrustTun            = newSystem32LazyDLL("wintrust.dll")
+	modCrypt32Tun             = newSystem32LazyDLL("crypt32.dll")
 	procCreateEventWTun       = modK32Tun.NewProc("CreateEventW")
 	procSetEventTun           = modK32Tun.NewProc("SetEvent")
 	procWaitForMultipleObject = modK32Tun.NewProc("WaitForMultipleObjects")
 	procRtlMoveMemory         = modNtdllTun.NewProc("RtlMoveMemory")
 	procWinVerifyTrust        = modWintrustTun.NewProc("WinVerifyTrust")
+	procWTHelperProvData      = modWintrustTun.NewProc("WTHelperProvDataFromStateData")
+	procWTHelperGetSigner     = modWintrustTun.NewProc("WTHelperGetProvSignerFromChain")
+	procCertGetNameStringW    = modCrypt32Tun.NewProc("CertGetNameStringW")
+	validWinTunIfnameRe       = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,32}$`)
 )
+
+func getWindowsSystem32Dir() string {
+	var buf [260]uint16
+	r0, _, _ := procGetSystemDirectoryW.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if r0 > 0 && int(r0) < len(buf) {
+		return syscall.UTF16ToString(buf[:r0])
+	}
+	if sr := os.Getenv("SystemRoot"); sr != "" {
+		return filepath.Join(sr, "System32")
+	}
+	return `C:\Windows\System32`
+}
+
+func newSystem32LazyDLL(name string) *syscall.LazyDLL {
+	return syscall.NewLazyDLL(filepath.Join(getWindowsSystem32Dir(), name))
+}
 
 const (
 	wintunRingCapacity        = 0x400000 // 4 MiB ring buffer
@@ -35,7 +60,20 @@ const (
 	wtdStateActionVerify      = 1
 	wtdStateActionClose       = 2
 	wtdCacheOnlyURLRetrieval  = 0x00001000
+	certNameSimpleDisplayType = 4
 )
+
+type cryptProviderSigner struct {
+	cbStruct         uint32
+	sftVerifyAsOf    syscall.Filetime
+	csCertChain      uint32
+	pasCertChain     uintptr // *cryptProviderCert
+}
+
+type cryptProviderCert struct {
+	cbStruct uint32
+	pCert    *syscall.CertContext
+}
 
 type winTrustGUID struct {
 	Data1 uint32
@@ -74,14 +112,30 @@ var winTrustActionGenericVerifyV2 = winTrustGUID{
 	Data4: [8]byte{0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE},
 }
 
-func verifyAuthenticodeSignature(filePath string) error {
+func verifyAndLockAuthenticodeDLL(filePath string) (syscall.Handle, error) {
 	path16, err := syscall.UTF16PtrFromString(filePath)
 	if err != nil {
-		return err
+		return syscall.InvalidHandle, err
 	}
+	// Open with FILE_SHARE_READ only (no write/delete sharing) to eliminate TOCTOU
+	// replacement between WinVerifyTrust and LoadLibrary.
+	hFile, err := syscall.CreateFile(
+		path16,
+		syscall.GENERIC_READ,
+		syscall.FILE_SHARE_READ,
+		nil,
+		syscall.OPEN_EXISTING,
+		syscall.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		return syscall.InvalidHandle, fmt.Errorf("failed to open wintun.dll %q for verification: %w", filePath, err)
+	}
+
 	fileInfo := winTrustFileInfo{
 		cbStruct:      uint32(unsafe.Sizeof(winTrustFileInfo{})),
 		pcwszFilePath: path16,
+		hFile:         hFile,
 	}
 	trustData := winTrustData{
 		cbStruct:            uint32(unsafe.Sizeof(winTrustData{})),
@@ -98,6 +152,15 @@ func verifyAuthenticodeSignature(filePath string) error {
 		uintptr(unsafe.Pointer(&actionID)),
 		uintptr(unsafe.Pointer(&trustData)),
 	)
+
+	var signerErr error
+	if r0 == 0 && trustData.hWVTStateData != 0 {
+		signerName := extractAuthenticodeSignerName(trustData.hWVTStateData)
+		if !strings.Contains(strings.ToLower(signerName), "wireguard") {
+			signerErr = fmt.Errorf("unexpected Authenticode signer %q for %q (expected WireGuard LLC); download official wintun.dll from https://www.wintun.net/", signerName, filePath)
+		}
+	}
+
 	trustData.dwStateAction = wtdStateActionClose
 	_, _, _ = procWinVerifyTrust.Call(
 		0,
@@ -105,9 +168,48 @@ func verifyAuthenticodeSignature(filePath string) error {
 		uintptr(unsafe.Pointer(&trustData)),
 	)
 	if r0 != 0 {
-		return fmt.Errorf("Authenticode signature verification failed for %q (WinVerifyTrust=0x%08x); download the official signed wintun.dll from https://www.wintun.net/", filePath, uint32(r0))
+		_ = syscall.CloseHandle(hFile)
+		return syscall.InvalidHandle, fmt.Errorf("Authenticode signature verification failed for %q (WinVerifyTrust=0x%08x); download the official signed wintun.dll from https://www.wintun.net/", filePath, uint32(r0))
 	}
-	return nil
+	if signerErr != nil {
+		_ = syscall.CloseHandle(hFile)
+		return syscall.InvalidHandle, signerErr
+	}
+	return hFile, nil
+}
+
+func extractAuthenticodeSignerName(stateData syscall.Handle) string {
+	provData, _, _ := procWTHelperProvData.Call(uintptr(stateData))
+	if provData == 0 {
+		return ""
+	}
+	signerPtr, _, _ := procWTHelperGetSigner.Call(provData, 0, 0, 0)
+	if signerPtr == 0 {
+		return ""
+	}
+	var signer cryptProviderSigner
+	_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&signer)), signerPtr, unsafe.Sizeof(signer))
+	if signer.csCertChain == 0 || signer.pasCertChain == 0 {
+		return ""
+	}
+	var certEntry cryptProviderCert
+	_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&certEntry)), signer.pasCertChain, unsafe.Sizeof(certEntry))
+	if certEntry.pCert == nil {
+		return ""
+	}
+	var nameBuf [256]uint16
+	n, _, _ := procCertGetNameStringW.Call(
+		uintptr(unsafe.Pointer(certEntry.pCert)),
+		certNameSimpleDisplayType,
+		0,
+		0,
+		uintptr(unsafe.Pointer(&nameBuf[0])),
+		uintptr(len(nameBuf)),
+	)
+	if n <= 1 {
+		return ""
+	}
+	return syscall.UTF16ToString(nameBuf[:n-1])
 }
 
 type windowsTunDevice struct {
@@ -143,10 +245,15 @@ func openNativeTunDevice(ifname string, wintunDLL string, onPacket func([]byte))
 	if strings.TrimSpace(ifname) == "" {
 		ifname = "sp0"
 	}
+	if !validWinTunIfnameRe.MatchString(ifname) {
+		return nil, fmt.Errorf("invalid Windows TUN interface name: %q", ifname)
+	}
 
-	if err := verifyAuthenticodeSignature(dllPath); err != nil {
+	lockHandle, err := verifyAndLockAuthenticodeDLL(dllPath)
+	if err != nil {
 		return nil, err
 	}
+	defer syscall.CloseHandle(lockHandle)
 
 	dll := syscall.NewLazyDLL(dllPath)
 	if err := dll.Load(); err != nil {

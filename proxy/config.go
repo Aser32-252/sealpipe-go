@@ -252,6 +252,9 @@ func LoadProxyRoleConfig(configPath string) (*ProxyRoleConfig, error) {
 		if b, ok := asBoolPtr(cfg["open"]); ok {
 			out.Open = b
 		}
+		if b, ok := asBoolPtr(cfg["denyPrivate"]); ok {
+			out.DenyPrivate = b
+		}
 		if cfg["next"] != nil {
 			nx, err := parseHopEntryAny(cfg["next"], baseDir, "next")
 			if err != nil {

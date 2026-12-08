@@ -361,6 +361,7 @@ type ExitTunGatewayOptions struct {
 	MTU           int
 	Configure     bool
 	EnableNAT     bool
+	DenyPrivate   bool
 	MaxQueueBytes int64
 }
 
@@ -387,6 +388,19 @@ func (c *exitTunClient) HandlePacket(pkt []byte) {
 	if binary.BigEndian.Uint32(pkt[12:16]) != c.clientIPUint32 {
 		return
 	}
+	if c.gw.denyPrivate.Load() {
+		dstU32 := binary.BigEndian.Uint32(pkt[16:20])
+		dstIP := net.IPv4(pkt[16], pkt[17], pkt[18], pkt[19])
+		if dstU32 == c.gw.gatewayIPUint32 {
+			// Allow UDP/53 to the TUN gateway IP for in-tunnel DNS resolution only.
+			ihl := int(pkt[0]&0x0f) * 4
+			if pkt[9] != 17 || ihl < 20 || len(pkt) < ihl+8 || binary.BigEndian.Uint16(pkt[ihl+2:ihl+4]) != 53 {
+				return
+			}
+		} else if IsPrivateOrInternalIP(dstIP) {
+			return
+		}
+	}
 	_ = c.gw.dev.WritePacket(pkt)
 }
 
@@ -411,6 +425,7 @@ type exitTunGatewayImpl struct {
 	minClientU32    uint32
 	maxClientU32    uint32
 	maxQueueBytes   int64
+	denyPrivate     atomic.Bool
 
 	mu          sync.RWMutex
 	clientsByIP map[uint32]*exitTunClient
@@ -423,6 +438,7 @@ func (g *exitTunGatewayImpl) Name() string      { return g.dev.Name() }
 func (g *exitTunGatewayImpl) GatewayIP() string { return g.gatewayIP }
 func (g *exitTunGatewayImpl) PrefixLen() int    { return g.prefixLen }
 func (g *exitTunGatewayImpl) MTU() int          { return g.mtu }
+func (g *exitTunGatewayImpl) SetDenyPrivate(v bool) { g.denyPrivate.Store(v) }
 
 func (g *exitTunGatewayImpl) isAssignable(u uint32) bool {
 	return u >= g.minClientU32 && u <= g.maxClientU32 && u != g.gatewayIPUint32
@@ -538,6 +554,7 @@ func CreateExitTunGateway(opts ExitTunGatewayOptions) (ExitTunGateway, error) {
 		clientsByIP:     make(map[uint32]*exitTunClient),
 		nextCursor:      minClient,
 	}
+	gw.denyPrivate.Store(opts.DenyPrivate)
 
 	dev, err := openNativeTunDevice(opts.Ifname, "", func(pkt []byte) {
 		if len(pkt) < 20 || (pkt[0]>>4) != 4 {
@@ -828,6 +845,11 @@ func runIPBatch(lines []string) error {
 	if len(lines) == 0 {
 		return nil
 	}
+	for _, line := range lines {
+		if strings.ContainsAny(line, "\r\n") {
+			return errors.New("ip -batch line contains invalid newline character")
+		}
+	}
 	cmd := exec.Command("ip", "-4", "-batch", "-")
 	cmd.Stdin = strings.NewReader(strings.Join(lines, "\n") + "\n")
 	var stderr bytes.Buffer
@@ -865,12 +887,45 @@ type genericRouteController struct {
 	addTunSingle    func(ip string) []string
 	execDel         func(args []string)
 	staticProtected map[string]struct{}
+	protectedNets   []*net.IPNet
 	dynamicOrder    []string
 	dynamicMap      map[string][]string
 	delStatic       [][]string
 	defaultRoute    bool
 	gatewayIP       string
 	entryIP         string
+	physVia         string
+}
+
+func (c *genericRouteController) addProtectedCIDR(cidr string) {
+	c.staticProtected[cidr] = struct{}{}
+	if _, n, err := net.ParseCIDR(cidr); err == nil && n != nil {
+		c.protectedNets = append(c.protectedNets, n)
+	}
+}
+
+func isSafeDynamicRouteIPv4(raw, entryIP, gatewayIP, physVia string, protectedNets []*net.IPNet) (string, bool) {
+	parsed := net.ParseIP(strings.TrimSpace(raw))
+	if parsed == nil {
+		return "", false
+	}
+	v4 := parsed.To4()
+	if v4 == nil {
+		return "", false
+	}
+	if IsPrivateOrInternalIP(v4) {
+		return "", false
+	}
+	canon := v4.String()
+	if canon == entryIP || canon == gatewayIP || (physVia != "" && canon == physVia) {
+		return "", false
+	}
+	for _, n := range protectedNets {
+		if n.Contains(v4) {
+			return "", false
+		}
+	}
+	return canon, true
 }
 
 func (c *genericRouteController) evictLocked() {
@@ -890,9 +945,9 @@ func (c *genericRouteController) AddBypassIPs(ipv4List []string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, ip := range ipv4List {
-		parsed := net.ParseIP(ip)
-		if parsed == nil || parsed.To4() == nil || strings.HasPrefix(ip, "127.") || ip == c.gatewayIP {
+	for _, rawIP := range ipv4List {
+		ip, ok := isSafeDynamicRouteIPv4(rawIP, c.entryIP, c.gatewayIP, c.physVia, c.protectedNets)
+		if !ok {
 			continue
 		}
 		cidr := ip + "/32"
@@ -916,9 +971,9 @@ func (c *genericRouteController) AddTunnelIPs(ipv4List []string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, ip := range ipv4List {
-		parsed := net.ParseIP(ip)
-		if parsed == nil || parsed.To4() == nil || strings.HasPrefix(ip, "127.") || ip == c.entryIP || ip == c.gatewayIP {
+	for _, rawIP := range ipv4List {
+		ip, ok := isSafeDynamicRouteIPv4(rawIP, c.entryIP, c.gatewayIP, c.physVia, c.protectedNets)
+		if !ok {
 			continue
 		}
 		cidr := ip + "/32"
@@ -1188,12 +1243,24 @@ func installClientTunRoutes(
 		return InstallWindowsClientTunRoutes(tunName, gatewayIP, entryIP, phys, defaultRoute, excludeCIDRs, includeCIDRs, nil), nil
 	}
 
+	if gatewayIP != "" {
+		u, uerr := IPv4ToUint32(gatewayIP)
+		if uerr != nil {
+			return nil, fmt.Errorf("invalid TUN gateway IP: %w", uerr)
+		}
+		gatewayIP = Uint32ToIPv4(u)
+	}
+	physVia := ""
+	if phys != nil {
+		physVia = phys.Via
+	}
 	rc := &genericRouteController{
 		staticProtected: make(map[string]struct{}),
 		dynamicMap:      make(map[string][]string),
 		defaultRoute:    defaultRoute,
 		gatewayIP:       gatewayIP,
 		entryIP:         entryIP,
+		physVia:         physVia,
 		execDel: func(args []string) {
 			all := append([]string{"-4"}, args...)
 			_ = exec.Command("ip", all...).Run()
@@ -1205,7 +1272,7 @@ func installClientTunRoutes(
 		if phys == nil || phys.Dev == "" {
 			return
 		}
-		rc.staticProtected[cidr] = struct{}{}
+		rc.addProtectedCIDR(cidr)
 		if phys.Via != "" {
 			addBatch = append(addBatch, fmt.Sprintf("route replace %s via %s dev %s proto %s", cidr, phys.Via, phys.Dev, tunRouteProto))
 			rc.delStatic = append(rc.delStatic, []string{"route", "del", cidr, "via", phys.Via, "dev", phys.Dev, "proto", tunRouteProto})
@@ -1236,7 +1303,7 @@ func installClientTunRoutes(
 	}
 	if gatewayIP != "" {
 		for _, c := range includeCIDRs {
-			rc.staticProtected[c] = struct{}{}
+			rc.addProtectedCIDR(c)
 			addBatch = append(addBatch, fmt.Sprintf("route replace %s via %s dev %s proto %s", c, gatewayIP, tunName, tunRouteProto))
 			rc.delStatic = append(rc.delStatic, []string{"route", "del", c, "dev", tunName, "proto", tunRouteProto})
 		}
@@ -1276,6 +1343,11 @@ func setupTunSystemDNS(tunName, gatewayIP string, defaultRoute bool, tunnelDomai
 	hasSelective := tunnelDomainRules != nil && !tunnelDomainRules.IsEmpty()
 	if !defaultRoute && !hasSelective {
 		return func() {}
+	}
+	if u, uerr := IPv4ToUint32(gatewayIP); uerr != nil {
+		return func() {}
+	} else {
+		gatewayIP = Uint32ToIPv4(u)
 	}
 
 	switch runtime.GOOS {
@@ -1576,6 +1648,7 @@ func StartLocalTun(ctx context.Context, opts LocalTunOptions) (*LocalTun, error)
 	}
 
 	var dev NativeTunDevice
+	tunDNSSem := make(chan struct{}, 128)
 	dev, err = openNativeTunDevice(opts.Ifname, opts.WintunDLL, func(pkt []byte) {
 		if closed.Load() || len(pkt) < 20 || (pkt[0]>>4) != 4 {
 			return
@@ -1583,7 +1656,13 @@ func StartLocalTun(ctx context.Context, opts LocalTunOptions) (*LocalTun, error)
 		gwU32 := gatewayIPU32.Load()
 		if tunDNS != nil && gwU32 != 0 {
 			if dnsReq := ExtractTunDNSUDPQuery(pkt, gwU32); dnsReq != nil {
+				select {
+				case tunDNSSem <- struct{}{}:
+				default:
+					return
+				}
 				go func(q *TunDNSUDPQuery) {
+					defer func() { <-tunDNSSem }()
 					if closed.Load() {
 						return
 					}
@@ -1724,6 +1803,12 @@ func StartLocalTun(ctx context.Context, opts LocalTunOptions) (*LocalTun, error)
 			ch.Close()
 			return LocalTunInfo{}, errors.New("exit server did not return a TUN client IP")
 		}
+		if u, uerr := IPv4ToUint32(assignedIP); uerr != nil {
+			ch.Close()
+			return LocalTunInfo{}, fmt.Errorf("invalid TUN client IP from exit server: %w", uerr)
+		} else {
+			assignedIP = Uint32ToIPv4(u)
+		}
 		gwIP := ch.Config.GatewayIP
 		prefixLen := staticPrefix
 		if prefixLen <= 0 {
@@ -1741,9 +1826,13 @@ func StartLocalTun(ctx context.Context, opts LocalTunOptions) (*LocalTun, error)
 		}
 
 		if gwIP != "" {
-			if u, uerr := IPv4ToUint32(gwIP); uerr == nil {
-				gatewayIPU32.Store(u)
+			u, uerr := IPv4ToUint32(gwIP)
+			if uerr != nil {
+				ch.Close()
+				return LocalTunInfo{}, fmt.Errorf("invalid TUN gateway IP from exit server: %w", uerr)
 			}
+			gwIP = Uint32ToIPv4(u)
+			gatewayIPU32.Store(u)
 		}
 		currentEffMTU.Store(int32(effMTU))
 

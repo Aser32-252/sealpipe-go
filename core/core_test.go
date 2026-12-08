@@ -323,3 +323,155 @@ func TestSendDatagramRejectsOversizedPayload(t *testing.T) {
 		t.Fatal("oversized SendDatagram should fail locally without closing MuxSession")
 	}
 }
+
+func TestFrameParserConcurrentCloseNoRace(t *testing.T) {
+	srvID, err := GenerateIdentity("srv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliID, err := GenerateIdentity("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvPub, err := LoadAuthorizedKeys(srvID.PublicKeyLine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for iter := 0; iter < 15; iter++ {
+		c1, c2 := net.Pipe()
+		srv, err := NewTunnelConn(c1, TunnelOptions{
+			Role:           "server",
+			Key:            srvID,
+			AllowAnyClient: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cli, err := NewTunnelConn(c2, TunnelOptions{
+			Role:             "client",
+			Key:              cliID,
+			ServerPublicKeys: srvPub,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		errCh := make(chan error, 2)
+		go func() { errCh <- srv.Handshake(context.Background()) }()
+		go func() { errCh <- cli.Handshake(context.Background()) }()
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			for j := 0; j < 20; j++ {
+				if _, werr := cli.Write([]byte("concurrent-close-frame")); werr != nil {
+					return
+				}
+			}
+		}()
+		time.Sleep(1 * time.Millisecond)
+		_ = srv.Close()
+		_ = cli.Close()
+	}
+}
+
+func TestRekeyFlag0EnforcesFloodLimit(t *testing.T) {
+	srvID, err := GenerateIdentity("srv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliID, err := GenerateIdentity("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvPub, err := LoadAuthorizedKeys(srvID.PublicKeyLine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	srv, err := NewTunnelConn(c1, TunnelOptions{Role: "server", Key: srvID, AllowAnyClient: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := NewTunnelConn(c2, TunnelOptions{Role: "client", Key: cliID, ServerPublicKeys: srvPub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	defer cli.Close()
+
+	errCh := make(chan error, 2)
+	go func() { errCh <- srv.Handshake(context.Background()) }()
+	go func() { errCh <- cli.Handshake(context.Background()) }()
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+
+	// Sending >64 MsgRekey(0x00) frames within 1 second must trigger ERR_REKEY_FLOOD.
+	for i := 0; i < 80; i++ {
+		if err := cli.performSendRekey(false); err != nil {
+			break
+		}
+	}
+	buf := make([]byte, 16)
+	_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, rerr := srv.Read(buf)
+	if rerr == nil || !HasErrorCode(rerr, "ERR_REKEY_FLOOD") {
+		t.Fatalf("expected ERR_REKEY_FLOOD for >64 MsgRekey(0x00) frames, got: %v", rerr)
+	}
+}
+
+func TestMuxMaxConcurrentStreamsCap(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	blockCh := make(chan struct{})
+	defer close(blockCh)
+
+	srvMux := NewMuxSession(c1, MuxSessionOptions{
+		Initiator:            false,
+		MaxConcurrentStreams: 4,
+		OnStream: func(st *MuxStream, meta []byte, accept StreamAcceptFunc, reject StreamRejectFunc) {
+			accept(nil)
+			<-blockCh
+		},
+	})
+	defer srvMux.Close()
+	cliMux := NewMuxSession(c2, MuxSessionOptions{Initiator: true})
+	defer cliMux.Close()
+
+	for i := 0; i < 4; i++ {
+		if _, err := cliMux.OpenStream(context.Background(), []byte(`{"type":"tcp"}`)); err != nil {
+			t.Fatalf("stream %d should succeed: %v", i, err)
+		}
+	}
+	if _, err := cliMux.OpenStream(context.Background(), []byte(`{"type":"tcp"}`)); err == nil {
+		t.Fatal("expected 5th concurrent stream to be rejected by MaxConcurrentStreams=4")
+	}
+}
+
+func TestWSPathRejectsCRLFAndControlFrameOversize(t *testing.T) {
+	if _, err := ParseEndpoint("ws://127.0.0.1:8080/a HTTP/1.1\r\nX-Injected: 1", "127.0.0.1"); err == nil {
+		t.Fatal("expected ParseEndpoint to reject CRLF/whitespace in wsPath")
+	}
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	wsSrv := NewWebSocketConn(c1, false, nil)
+	go func() {
+		_, _ = c2.Write(encodeWSFrame(0x09, make([]byte, 126), true))
+	}()
+	buf := make([]byte, 32)
+	if _, err := wsSrv.Read(buf); err == nil {
+		t.Fatal("expected WebSocketConn to reject >125-byte Ping control frame")
+	}
+}

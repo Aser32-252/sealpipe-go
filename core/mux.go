@@ -188,7 +188,12 @@ func (s *MuxStream) onWindow(delta uint32) {
 		return
 	}
 	s.mu.Lock()
-	s.sendWindow += int(delta)
+	next := int64(s.sendWindow) + int64(delta)
+	const maxSendWindow = 64 * 1024 * 1024
+	if next > maxSendWindow {
+		next = maxSendWindow
+	}
+	s.sendWindow = int(next)
 	s.cond.Broadcast()
 	s.mu.Unlock()
 }
@@ -423,11 +428,14 @@ type StreamAcceptFunc func(responseMeta []byte)
 type StreamRejectFunc func(reason string)
 type IncomingStreamHandler func(stream *MuxStream, metadata []byte, accept StreamAcceptFunc, reject StreamRejectFunc)
 
+const DefaultMaxConcurrentStreams = 256
+
 type MuxSessionOptions struct {
-	Initiator   bool
-	OpenTimeout time.Duration
-	OnStream    IncomingStreamHandler
-	OnDatagram  func(channelID uint32, payload []byte)
+	Initiator            bool
+	OpenTimeout          time.Duration
+	MaxConcurrentStreams int
+	OnStream             IncomingStreamHandler
+	OnDatagram           func(channelID uint32, payload []byte)
 }
 
 type pendingMuxOpen struct {
@@ -439,6 +447,7 @@ type MuxSession struct {
 	carrier     net.Conn
 	initiator   bool
 	openTimeout time.Duration
+	maxStreams  int
 	onStream    IncomingStreamHandler
 
 	writeMu sync.Mutex
@@ -467,10 +476,15 @@ func NewMuxSession(carrier net.Conn, opts MuxSessionOptions) *MuxSession {
 	if opts.Initiator {
 		startID = 1
 	}
+	maxStreams := opts.MaxConcurrentStreams
+	if maxStreams <= 0 {
+		maxStreams = DefaultMaxConcurrentStreams
+	}
 	s := &MuxSession{
 		carrier:       carrier,
 		initiator:     opts.Initiator,
 		openTimeout:   openTimeout,
+		maxStreams:    maxStreams,
 		onStream:      opts.OnStream,
 		nextStreamID:  startID,
 		streams:       make(map[uint32]*MuxStream),
@@ -723,9 +737,19 @@ func (s *MuxSession) handleFrame(frameType byte, streamID uint32, payload []byte
 	case MuxOpen:
 		s.mu.Lock()
 		_, dup := s.streams[streamID]
+		overLimit := s.maxStreams > 0 && len(s.streams) >= s.maxStreams
+		draining := s.goawayReceived.Load() || s.retiring.Load()
 		s.mu.Unlock()
 		if streamID == 0 || dup {
 			_ = s.writeFrame(MuxOpenErr, streamID, packPaddedMeta([]byte("Invalid or duplicate streamId"), false))
+			return nil
+		}
+		if draining {
+			_ = s.writeFrame(MuxOpenErr, streamID, packPaddedMeta([]byte("Session is draining"), false))
+			return nil
+		}
+		if overLimit {
+			_ = s.writeFrame(MuxOpenErr, streamID, packPaddedMeta([]byte("Max concurrent streams exceeded"), false))
 			return nil
 		}
 		meta, err := unpackPaddedMeta(payload)

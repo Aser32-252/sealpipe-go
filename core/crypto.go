@@ -1005,6 +1005,7 @@ func DefaultMaxFrameSize(frameType byte) int {
 type FrameHandler func(frameType byte, payload []byte, hello *DecodedClientHello, salt []byte) error
 
 type FrameParser struct {
+	mu            sync.Mutex
 	buf           bytes.Buffer
 	onFrame       FrameHandler
 	maxPayloadFn  func(byte) int
@@ -1047,7 +1048,15 @@ func NewFrameParser(onFrame FrameHandler, maxPayloadFn func(byte) int) *FramePar
 	}
 }
 
+func (p *FrameParser) HasMatchedClientHello() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.chMatched != nil
+}
+
 func (p *FrameParser) SetClientHelloSecrets(secrets [][]byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.mode = "client-hello"
 	p.chSecrets = secrets
 	p.chCheckedSlots = 0
@@ -1055,12 +1064,16 @@ func (p *FrameParser) SetClientHelloSecrets(secrets [][]byte) {
 }
 
 func (p *FrameParser) SetServerHelloSeed(shSeed []byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.mode = "server-hello"
 	p.shSeed = append([]byte(nil), shSeed...)
 	p.shPending = nil
 }
 
 func (p *FrameParser) SetCipher(cs *CipherState) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.mode = "cipher"
 	p.cipherState = cs
 	p.chSecrets = nil
@@ -1073,6 +1086,12 @@ func (p *FrameParser) SetCipher(cs *CipherState) {
 }
 
 func (p *FrameParser) Stop() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopLocked()
+}
+
+func (p *FrameParser) stopLocked() {
 	p.stopped = true
 	p.buf.Reset()
 	p.cipherState = nil
@@ -1086,7 +1105,12 @@ func (p *FrameParser) Stop() {
 }
 
 func (p *FrameParser) Push(chunk []byte) error {
-	if p.stopped || len(chunk) == 0 {
+	if len(chunk) == 0 {
+		return nil
+	}
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
 		return nil
 	}
 	p.buf.Write(chunk)
@@ -1096,6 +1120,7 @@ func (p *FrameParser) Push(chunk []byte) error {
 			for p.chMatched == nil {
 				needed := HandshakeNonceSize + (p.chCheckedSlots+1)*CHSlotWireSize
 				if p.buf.Len() < needed {
+					p.mu.Unlock()
 					return nil
 				}
 				peeked := p.buf.Bytes()[:needed]
@@ -1117,13 +1142,15 @@ func (p *FrameParser) Push(chunk []byte) error {
 				}
 				p.chCheckedSlots++
 				if p.chCheckedSlots >= MaxKeySlots {
-					p.Stop()
+					p.stopLocked()
+					p.mu.Unlock()
 					return NewProtocolError("ERR_HANDSHAKE_AUTH", "Unauthenticated CLIENT_HELLO")
 				}
 			}
 
 			m := p.chMatched
 			if p.buf.Len() < m.totalWireLen {
+				p.mu.Unlock()
 				return nil
 			}
 			_ = p.buf.Next(m.prefixLen)
@@ -1133,11 +1160,17 @@ func (p *FrameParser) Push(chunk []byte) error {
 
 			decoded, err := decryptClientHelloBody(m.shSeed, m.cSalt, encBody)
 			if err != nil {
-				p.Stop()
+				p.stopLocked()
+				p.mu.Unlock()
 				return err
 			}
-			if err := p.onFrame(MsgClientHello, nil, decoded, m.cSalt); err != nil {
-				p.Stop()
+			onFrame := p.onFrame
+			p.mu.Unlock()
+			err = onFrame(MsgClientHello, nil, decoded, m.cSalt)
+			p.mu.Lock()
+			if err != nil {
+				p.stopLocked()
+				p.mu.Unlock()
 				return err
 			}
 			continue
@@ -1147,23 +1180,27 @@ func (p *FrameParser) Push(chunk []byte) error {
 			if p.shPending == nil {
 				neededHdr := HandshakeNonceSize + SHHdrWireSize
 				if p.buf.Len() < neededHdr {
+					p.mu.Unlock()
 					return nil
 				}
 				sSalt := append([]byte(nil), p.buf.Next(HandshakeNonceSize)...)
 				encHdr := append([]byte(nil), p.buf.Next(SHHdrWireSize)...)
 				bodyEncLen, err := decryptServerHelloHeader(p.shSeed, sSalt, encHdr)
 				if err != nil {
-					p.Stop()
+					p.stopLocked()
+					p.mu.Unlock()
 					return err
 				}
 				if bodyEncLen < SHBodyMinEncSize || bodyEncLen > SHBodyMaxEncSize {
-					p.Stop()
+					p.stopLocked()
+					p.mu.Unlock()
 					return NewProtocolError("ERR_HANDSHAKE_FORMAT", "Invalid SERVER_HELLO body length")
 				}
 				p.shPending = &shPendingState{sSalt: sSalt, bodyEncLen: bodyEncLen}
 			}
 
 			if p.buf.Len() < p.shPending.bodyEncLen {
+				p.mu.Unlock()
 				return nil
 			}
 			sp := p.shPending
@@ -1171,11 +1208,17 @@ func (p *FrameParser) Push(chunk []byte) error {
 			encBody := append([]byte(nil), p.buf.Next(sp.bodyEncLen)...)
 			decBody, err := decryptServerHelloBody(p.shSeed, sp.sSalt, encBody)
 			if err != nil {
-				p.Stop()
+				p.stopLocked()
+				p.mu.Unlock()
 				return err
 			}
-			if err := p.onFrame(MsgServerHello, decBody, nil, sp.sSalt); err != nil {
-				p.Stop()
+			onFrame := p.onFrame
+			p.mu.Unlock()
+			err = onFrame(MsgServerHello, decBody, nil, sp.sSalt)
+			p.mu.Lock()
+			if err != nil {
+				p.stopLocked()
+				p.mu.Unlock()
 				return err
 			}
 			continue
@@ -1183,12 +1226,18 @@ func (p *FrameParser) Push(chunk []byte) error {
 
 		if !p.hasPendingHdr {
 			if p.buf.Len() < FrameHeaderSize {
+				p.mu.Unlock()
 				return nil
 			}
 			hdrBytes := p.buf.Next(FrameHeaderSize)
 			var fType byte
 			var fLen uint32
 			if p.mode == "cipher" {
+				if p.cipherState == nil {
+					p.stopLocked()
+					p.mu.Unlock()
+					return nil
+				}
 				fType, fLen = p.cipherState.DecryptHeader(hdrBytes)
 			} else {
 				fType = hdrBytes[0]
@@ -1196,11 +1245,13 @@ func (p *FrameParser) Push(chunk []byte) error {
 			}
 			maxLen := p.maxPayloadFn(fType)
 			if maxLen < 0 {
-				p.Stop()
+				p.stopLocked()
+				p.mu.Unlock()
 				return NewProtocolError("ERR_UNKNOWN_FRAME", fmt.Sprintf("Unknown frame type: 0x%02x", fType))
 			}
-			if int(fLen) > maxLen {
-				p.Stop()
+			if uint64(fLen) > uint64(maxLen) {
+				p.stopLocked()
+				p.mu.Unlock()
 				return NewProtocolError("ERR_FRAME_TOO_LARGE", fmt.Sprintf("Frame length %d exceeds limit %d for type 0x%02x", fLen, maxLen, fType))
 			}
 			p.hasPendingHdr = true
@@ -1209,6 +1260,7 @@ func (p *FrameParser) Push(chunk []byte) error {
 		}
 
 		if p.buf.Len() < p.pendingLen {
+			p.mu.Unlock()
 			return nil
 		}
 		var rawBody []byte
@@ -1220,10 +1272,16 @@ func (p *FrameParser) Push(chunk []byte) error {
 		p.pendingType = 0
 		p.pendingLen = 0
 
-		if err := p.onFrame(fType, rawBody, nil, nil); err != nil {
-			p.Stop()
+		onFrame := p.onFrame
+		p.mu.Unlock()
+		err := onFrame(fType, rawBody, nil, nil)
+		p.mu.Lock()
+		if err != nil {
+			p.stopLocked()
+			p.mu.Unlock()
 			return err
 		}
 	}
+	p.mu.Unlock()
 	return nil
 }

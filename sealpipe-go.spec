@@ -1,5 +1,5 @@
 Name:           sealpipe-go
-Version:        2.4.7
+Version:        2.4.8
 Release:        1%{?dist}
 Summary:        Go implementation of the SealPipe core transport, multi-hop proxy, and L3 TUN gateway
 
@@ -81,3 +81,5 @@ install -m0644 examples/*.jsonc %{buildroot}%{_docdir}/%{name}/examples/
 - Add Debian and RHEL packaging.
 * Mon Dec 07 2026 Aser32-252 - 2.4.7
 - Security hardening for Windows Wintun/Named Pipes, MuxDgram bounds, and exit --deny-private.
+* Tue Dec 08 2026 Aser32-252 - 2.4.8
+- Security hardening from v2.4.7 audit: relay IPC/SSRF controls, TUN GatewayIP/route/denyPrivate, FrameParser race, Mux/DNS/WS/Windows fixes.

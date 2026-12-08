@@ -256,7 +256,10 @@ func (c *TunnelConn) writeRawTracked(b []byte) error {
 }
 
 func (c *TunnelConn) maxAllowedPayload(frameType byte) int {
-	switch c.state {
+	c.stateMu.Lock()
+	st := c.state
+	c.stateMu.Unlock()
+	switch st {
 	case stateWaitClientHello:
 		if frameType == MsgClientHello {
 			return ClientHelloMaxSize
@@ -299,8 +302,9 @@ func (c *TunnelConn) runLifecycle() {
 		}
 	}
 	hsDeadline := time.Now().Add(hsTimeout)
+	defer c.parser.Stop()
 	if hsTimeout > 0 {
-		_ = c.rawConn.SetReadDeadline(hsDeadline)
+		_ = c.rawConn.SetDeadline(hsDeadline)
 	}
 
 	if c.role == "client" {
@@ -324,14 +328,17 @@ func (c *TunnelConn) runLifecycle() {
 		// When server has --fallback configured and already captured partial non-matching bytes,
 		// use a short 30ms window before diverting non-tunnel HTTP requests to fallback.
 		if c.role == "server" && st == stateWaitClientHello && c.opts.OnProbeFallback != nil &&
-			preAuthBuf.Len() > 0 && c.parser.chMatched == nil {
+			preAuthBuf.Len() > 0 && !c.parser.HasMatchedClientHello() {
 			probeDL := time.Now().Add(30 * time.Millisecond)
 			if hsTimeout > 0 && hsDeadline.Before(probeDL) {
 				probeDL = hsDeadline
 			}
 			_ = c.rawConn.SetReadDeadline(probeDL)
+			if hsTimeout > 0 {
+				_ = c.rawConn.SetWriteDeadline(hsDeadline)
+			}
 		} else if hsTimeout > 0 {
-			_ = c.rawConn.SetReadDeadline(hsDeadline)
+			_ = c.rawConn.SetDeadline(hsDeadline)
 		}
 
 		n, rerr := c.rawConn.Read(readScratch[:])
@@ -367,7 +374,7 @@ func (c *TunnelConn) runLifecycle() {
 
 		if rerr != nil {
 			if c.role == "server" && stAfter == stateWaitClientHello {
-				if os.IsTimeout(rerr) && c.opts.OnProbeFallback != nil && preAuthBuf.Len() > 0 && c.parser.chMatched == nil && time.Now().Before(hsDeadline) {
+				if os.IsTimeout(rerr) && c.opts.OnProbeFallback != nil && preAuthBuf.Len() > 0 && !c.parser.HasMatchedClientHello() && time.Now().Before(hsDeadline) {
 					c.divertToFallback(preAuthBuf.Bytes(), NewProtocolError("ERR_HANDSHAKE_AUTH", "Unrecognized pre-auth stream diverted to fallback"))
 					return
 				}
@@ -387,8 +394,8 @@ func (c *TunnelConn) runLifecycle() {
 		}
 	}
 
-	// Handshake succeeded! Clear read deadline, start keepalive/rekey loops, and run open RX loop.
-	_ = c.rawConn.SetReadDeadline(time.Time{})
+	// Handshake succeeded! Clear read/write deadlines, start keepalive/rekey loops, and run open RX loop.
+	_ = c.rawConn.SetDeadline(time.Time{})
 	preAuthBuf.Reset()
 	c.startKeepAliveAndRekey()
 
@@ -422,7 +429,7 @@ func (c *TunnelConn) runLifecycle() {
 }
 
 func (c *TunnelConn) divertToFallback(captured []byte, reason error) {
-	_ = c.rawConn.SetReadDeadline(time.Time{})
+	_ = c.rawConn.SetDeadline(time.Time{})
 	c.stateMu.Lock()
 	c.state = stateClosed
 	c.zeroHandshakeSecretsLocked()
@@ -873,18 +880,16 @@ func (c *TunnelConn) handleOpenFrame(frameType byte, payload []byte) error {
 		if len(plaintext) < 1 || len(plaintext) > 256 || (plaintext[0] != 0 && plaintext[0] != 1) {
 			return NewProtocolError("ERR_INVALID_REKEY", "Malformed MSG_REKEY payload")
 		}
-		reqPeer := plaintext[0] == 1
-		if reqPeer {
-			now := time.Now()
-			if now.Sub(c.rekeyWinStart) > time.Second {
-				c.rekeyWinStart = now
-				c.rekeyWinCount = 0
-			}
-			c.rekeyWinCount++
-			if c.rekeyWinCount > 64 {
-				return NewProtocolError("ERR_REKEY_FLOOD", "Excessive MSG_REKEY rate from peer")
-			}
+		now := time.Now()
+		if now.Sub(c.rekeyWinStart) > time.Second {
+			c.rekeyWinStart = now
+			c.rekeyWinCount = 0
 		}
+		c.rekeyWinCount++
+		if c.rekeyWinCount > 64 {
+			return NewProtocolError("ERR_REKEY_FLOOD", "Excessive MSG_REKEY rate from peer")
+		}
+		reqPeer := plaintext[0] == 1
 		if err := c.recvCipher.Ratchet(); err != nil {
 			return err
 		}

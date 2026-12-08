@@ -826,3 +826,174 @@ func TestExitDenyPrivateTargets(t *testing.T) {
 		}
 	}
 }
+
+func TestDynamicRelayBlocksUnixPipeAndDenyPrivate(t *testing.T) {
+	relayID, err := core.GenerateIdentity("relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliID, err := core.GenerateIdentity("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayPub, err := core.LoadAuthorizedKeys(relayID.PublicKeyLine)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	relaySrv, err := StartRelayServer(RelayServerOptions{
+		Listen:         "127.0.0.1:0",
+		Key:            relayID,
+		AllowAnyClient: true,
+		DenyPrivate:    true,
+		Mode:           "onion",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relaySrv.Close()
+
+	for _, badNext := range []string{"unix:/tmp/nonexistent.sock", "pipe:testpipe", "127.0.0.1:8080", "169.254.169.254:80", "9000"} {
+		tc, derr := core.Dial(context.Background(), core.DialOptions{
+			Endpoint:         relaySrv.EndpointString(),
+			Key:              cliID,
+			ServerPublicKeys: relayPub,
+		})
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		req, _ := EncodeControlRequest(CmdExtend, map[string]any{"next": badNext})
+		_, _ = tc.Write(req)
+		_, rerr := ReadControlResponse(tc, 2*time.Second)
+		_ = tc.Close()
+		if rerr == nil {
+			t.Fatalf("expected dynamic relay to reject next=%q", badNext)
+		}
+	}
+}
+
+func TestExitDenyPrivateBlocksIPv6TransitionAndExitTun(t *testing.T) {
+	for _, addr := range []string{"64:ff9b::169.254.169.254", "64:ff9b::10.0.0.1", "::127.0.0.1", "2002:7f00:1::1", "2001::1", "fec0::1", "100::1"} {
+		ip := net.ParseIP(addr)
+		if !IsPrivateOrInternalIP(ip) {
+			t.Fatalf("expected IsPrivateOrInternalIP(%s) == true", addr)
+		}
+	}
+
+	// Verify exitTunClient.HandlePacket drops IMDS/RFC1918 when denyPrivate is enabled.
+	var written int
+	dev := &testMockTunDev{onWrite: func([]byte) { written++ }}
+	gw := &exitTunGatewayImpl{
+		dev:             dev,
+		gatewayIPUint32: 0x0a630001,
+		clientsByIP:     map[uint32]*exitTunClient{},
+	}
+	gw.SetDenyPrivate(true)
+	cli := &exitTunClient{gw: gw, clientIPUint32: 0x0a630002}
+
+	pkt := make([]byte, 20)
+	pkt[0] = 0x45
+	pkt[3] = 20
+	pkt[9] = 6
+	copy(pkt[12:16], []byte{10, 99, 0, 2})
+	copy(pkt[16:20], []byte{169, 254, 169, 254})
+	cli.HandlePacket(pkt)
+	if written != 0 {
+		t.Fatalf("expected DenyPrivate TUN gateway to drop 169.254.169.254 packet, wrote %d", written)
+	}
+	copy(pkt[16:20], []byte{1, 1, 1, 1})
+	cli.HandlePacket(pkt)
+	if written != 1 {
+		t.Fatalf("expected public IPv4 packet 1.1.1.1 to pass, wrote %d", written)
+	}
+}
+
+type testMockTunDev struct {
+	onWrite func([]byte)
+}
+
+func (m *testMockTunDev) Name() string                      { return "mock0" }
+func (m *testMockTunDev) Configure(TunConfigureParams) error { return nil }
+func (m *testMockTunDev) WritePacket(p []byte) error {
+	if m.onWrite != nil {
+		m.onWrite(p)
+	}
+	return nil
+}
+func (m *testMockTunDev) Close() error { return nil }
+
+func TestDNSValidationRejectsMismatchedTxID(t *testing.T) {
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, rerr := pc.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			// Always reply with wrong TxID (wireID ^ 0xffff)
+			resp := make([]byte, 0, n+16)
+			resp = append(resp, buf[0]^0xff, buf[1]^0xff, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00)
+			resp = append(resp, buf[12:n]...)
+			resp = append(resp, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2c, 0x00, 0x04, 198, 51, 100, 99)
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+
+	rules, err := CompileDomainRules([]string{"poison.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewDNSResolver(DNSResolverOptions{
+		Pool:           &MuxCircuitPool{},
+		Upstream:       "udp://127.0.0.1:53",
+		DirectUpstream: "udp://" + pc.LocalAddr().String(),
+		DirectRules:    rules,
+		QueryTimeout:   250 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	q := []byte{
+		0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		6, 'p', 'o', 'i', 's', 'o', 'n', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0,
+		0x00, 0x01, 0x00, 0x01,
+	}
+	resp := r.ResolvePacket(context.Background(), q)
+	parsed, perr := ParseDNSPacket(resp)
+	if perr != nil || parsed.RCode != 2 {
+		t.Fatalf("expected SERVFAIL (RCode=2) when direct UDP reply has mismatched TxID, got RCode=%d (%v)", parsed.RCode, perr)
+	}
+}
+
+func TestTunGatewayIPValidationAndDynamicRouteFiltering(t *testing.T) {
+	if err := runIPBatch([]string{"route replace 1.1.1.1/32 via 10.0.0.1\naddr add 2.2.2.2/32 dev lo"}); err == nil {
+		t.Fatal("expected runIPBatch to reject newline-injected line")
+	}
+
+	var installed []string
+	rc := &genericRouteController{
+		gatewayIP:       "10.99.0.1",
+		entryIP:         "203.0.113.10",
+		physVia:         "192.168.1.1",
+		staticProtected: map[string]struct{}{},
+		dynamicMap:      map[string][]string{},
+		defaultRoute:    false,
+		addTunSingle:    func(ip string) []string { installed = append(installed, ip); return []string{"del", ip} },
+		execDel:         func([]string) {},
+	}
+	rc.addProtectedCIDR("198.51.100.0/24")
+	rc.AddTunnelIPs([]string{"192.168.1.1", "0.0.0.0", "10.0.0.1", "169.254.169.254", "198.51.100.42", "93.184.216.34"})
+	if len(installed) != 1 || installed[0] != "93.184.216.34" {
+		t.Fatalf("expected only safe public IP 93.184.216.34 installed, got %v", installed)
+	}
+}

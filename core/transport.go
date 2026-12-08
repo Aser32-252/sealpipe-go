@@ -60,6 +60,30 @@ type Endpoint struct {
 	ServerName string
 }
 
+func validateWSPath(p string) error {
+	if p == "" || !strings.HasPrefix(p, "/") {
+		return fmt.Errorf("invalid WebSocket path: %q", p)
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] <= 0x20 || p[i] >= 0x7f {
+			return fmt.Errorf("invalid character in WebSocket path: %q", p)
+		}
+	}
+	return nil
+}
+
+func validateHeaderHostValue(h string) error {
+	if h == "" {
+		return errors.New("empty Host header value")
+	}
+	for i := 0; i < len(h); i++ {
+		if h[i] <= 0x20 || h[i] >= 0x7f {
+			return fmt.Errorf("invalid character in Host header: %q", h)
+		}
+	}
+	return nil
+}
+
 func ParseEndpoint(spec string, defaultHost string) (*Endpoint, error) {
 	str := strings.TrimSpace(spec)
 	if str == "" {
@@ -114,6 +138,9 @@ func ParseEndpoint(spec string, defaultHost string) (*Endpoint, error) {
 			}
 			ep := &Endpoint{Protocol: scheme, Host: host, Port: port}
 			if scheme == "ws" || scheme == "wss" {
+				if err := validateWSPath(wsPath); err != nil {
+					return nil, err
+				}
 				ep.WSPath = wsPath
 			}
 			if (scheme == "tls" || scheme == "wss") && host != "" && net.ParseIP(host) == nil {
@@ -293,7 +320,7 @@ type WebSocketConn struct {
 	writeMu    sync.Mutex
 	closeOnce  sync.Once
 	closeSent  bool
-	closeRecv  bool
+	closeRecv  atomic.Bool
 	lastRecvNs atomic.Int64
 
 	coalMu     sync.Mutex
@@ -319,7 +346,7 @@ func (w *WebSocketConn) Read(p []byte) (int, error) {
 	defer w.readMu.Unlock()
 
 	for w.plainBuf.Len() == 0 {
-		if w.closeRecv {
+		if w.closeRecv.Load() {
 			return 0, io.EOF
 		}
 		consumed, err := w.tryDecodeFrames()
@@ -329,7 +356,7 @@ func (w *WebSocketConn) Read(p []byte) (int, error) {
 		if w.plainBuf.Len() > 0 {
 			break
 		}
-		if w.closeRecv {
+		if w.closeRecv.Load() {
 			return 0, io.EOF
 		}
 		if !consumed {
@@ -341,7 +368,7 @@ func (w *WebSocketConn) Read(p []byte) (int, error) {
 			}
 			if rerr != nil {
 				if errors.Is(rerr, io.EOF) {
-					w.closeRecv = true
+					w.closeRecv.Store(true)
 					if w.rawBuf.Len() > 0 {
 						_, _ = w.tryDecodeFrames()
 						if w.plainBuf.Len() > 0 {
@@ -386,6 +413,10 @@ func (w *WebSocketConn) tryDecodeFrames() (bool, error) {
 			offset = 10
 		}
 
+		if (opcode&0x08) != 0 && payloadLen > 125 {
+			_ = w.Close()
+			return anyConsumed, errors.New("WebSocket control frame exceeds 125 bytes")
+		}
 		if payloadLen > maxWSPayload {
 			_ = w.Close()
 			return anyConsumed, errors.New("WebSocket frame exceeds maximum size")
@@ -419,7 +450,7 @@ func (w *WebSocketConn) tryDecodeFrames() (bool, error) {
 				w.plainBuf.Write(payload)
 			}
 		case 0x08:
-			w.closeRecv = true
+			w.closeRecv.Store(true)
 			w.writeMu.Lock()
 			if !w.closeSent {
 				w.closeSent = true
@@ -431,7 +462,11 @@ func (w *WebSocketConn) tryDecodeFrames() (bool, error) {
 		case 0x09:
 			w.writeMu.Lock()
 			if !w.closeSent {
-				_, _ = w.conn.Write(encodeWSFrame(0x0a, payload, w.isClient))
+				if _, werr := w.conn.Write(encodeWSFrame(0x0a, payload, w.isClient)); werr != nil {
+					w.writeMu.Unlock()
+					_ = w.Close()
+					return anyConsumed, werr
+				}
 			}
 			w.writeMu.Unlock()
 		}
@@ -523,7 +558,7 @@ func (w *WebSocketConn) CloseWrite() error {
 		w.closeSent = true
 		_, _ = w.conn.Write(encodeWSFrame(0x08, nil, w.isClient))
 	}
-	if w.closeRecv {
+	if w.closeRecv.Load() {
 		closeWriteConn(w.conn)
 	}
 	return nil
@@ -673,6 +708,10 @@ func DialTransport(ctx context.Context, ep *Endpoint, opts TransportOptions) (ne
 		if wsPath == "" {
 			wsPath = "/ws"
 		}
+		if err := validateWSPath(wsPath); err != nil {
+			_ = carrier.Close()
+			return nil, err
+		}
 		hostLabel := sni
 		if hostLabel == "" {
 			hostLabel = host
@@ -680,6 +719,10 @@ func DialTransport(ctx context.Context, ep *Endpoint, opts TransportOptions) (ne
 		hostHdr := hostLabel
 		if !((proto == "wss" && ep.Port == 443) || (proto == "ws" && ep.Port == 80)) {
 			hostHdr = net.JoinHostPort(hostLabel, strconv.Itoa(ep.Port))
+		}
+		if err := validateHeaderHostValue(hostHdr); err != nil {
+			_ = carrier.Close()
+			return nil, err
 		}
 
 		secKey := base64.StdEncoding.EncodeToString(randomBytes(16))
@@ -853,7 +896,12 @@ func ListenEndpointRaw(ep *Endpoint) (net.Listener, error) {
 		if err := PrepareUnixSocketPath(ep.Path); err != nil {
 			return nil, err
 		}
-		return net.Listen("unix", ep.Path)
+		ln, err := net.Listen("unix", ep.Path)
+		if err != nil {
+			return nil, err
+		}
+		_ = os.Chmod(ep.Path, 0o600)
+		return ln, nil
 	}
 	addr := net.JoinHostPort(ep.Host, strconv.Itoa(ep.Port))
 	return net.Listen("tcp", addr)

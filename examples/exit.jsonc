@@ -6,6 +6,7 @@
   "key": "./keys/exit.key",
   "auth": "./keys/authorized_keys",
   "udp": true,
+  "denyPrivate": true,
   "tun": {
     "enabled": false,
     "name": "sp0",

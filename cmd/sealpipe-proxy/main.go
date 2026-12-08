@@ -235,6 +235,7 @@ func runRelay(argv []string, preloaded *proxy.ProxyRoleConfig) {
 		{name: "key", short: "k"},
 		{name: "auth", short: "a"},
 		{name: "open", isBool: true},
+		{name: "deny-private", isBool: true},
 		{name: "next"},
 		{name: "tls-cert"},
 		{name: "tls-key"},
@@ -276,6 +277,10 @@ func runRelay(argv []string, preloaded *proxy.ProxyRoleConfig) {
 	allowOpen := cfg.Open != nil && *cfg.Open
 	if pf.set["open"] {
 		allowOpen = pf.bools["open"]
+	}
+	denyPrivate := cfg.DenyPrivate != nil && *cfg.DenyPrivate
+	if pf.set["deny-private"] {
+		denyPrivate = pf.bools["deny-private"]
 	}
 
 	var nextHopSpec *proxy.HopEntrySpec
@@ -358,6 +363,7 @@ func runRelay(argv []string, preloaded *proxy.ProxyRoleConfig) {
 		NextHop:        nextHopCfg,
 		AuthorizedKeys: authMap,
 		AllowAnyClient: allowOpen,
+		DenyPrivate:    denyPrivate,
 		TLSCert:        tlsCert,
 		TLSKey:         tlsKey,
 		Fallback:       fallback,
@@ -452,16 +458,16 @@ func runExit(argv []string, preloaded *proxy.ProxyRoleConfig) {
 	if pf.set["open"] {
 		allowOpen = pf.bools["open"]
 	}
+	denyPrivate := cfg.DenyPrivate != nil && *cfg.DenyPrivate
+	if pf.set["deny-private"] {
+		denyPrivate = pf.bools["deny-private"]
+	}
 	allowUDP := true
 	if cfg.UDP != nil {
 		allowUDP = *cfg.UDP
 	}
 	if pf.bools["no-udp"] {
 		allowUDP = false
-	}
-	denyPrivate := cfg.DenyPrivate != nil && *cfg.DenyPrivate
-	if pf.set["deny-private"] {
-		denyPrivate = pf.bools["deny-private"]
 	}
 	dnsServers := cfg.DNSServers
 	if pf.set["dns-server"] {
@@ -554,11 +560,12 @@ func runExit(argv []string, preloaded *proxy.ProxyRoleConfig) {
 		}
 
 		tunGW, err = proxy.CreateExitTunGateway(proxy.ExitTunGatewayOptions{
-			Ifname:    tunName,
-			CIDR:      tunCIDR,
-			MTU:       tunMTU,
-			Configure: tunCfg,
-			EnableNAT: tunNAT,
+			Ifname:      tunName,
+			CIDR:        tunCIDR,
+			MTU:         tunMTU,
+			Configure:   tunCfg,
+			EnableNAT:   tunNAT,
+			DenyPrivate: denyPrivate,
 		})
 		if err != nil {
 			die(err.Error())

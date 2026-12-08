@@ -46,6 +46,7 @@ type RelayContext struct {
 	InTunnel       *core.TunnelConn
 	RelayIdentity  *core.Identity
 	ConnectTimeout time.Duration
+	DenyPrivate    bool
 	OnRelay        func(RelayEvent)
 }
 
@@ -306,6 +307,44 @@ func openOnionCircuit(ctx context.Context, opts CircuitOptions) (net.Conn, error
 	}, nil
 }
 
+func resolveAndValidateDynamicRelayEndpoint(ctx context.Context, raw string, denyPrivate bool) (*core.Endpoint, error) {
+	ep, err := core.ParseEndpoint(raw, "")
+	if err != nil {
+		return nil, err
+	}
+	if ep.Path != "" || ep.Protocol == "unix" || ep.Protocol == "pipe" {
+		return nil, errors.New("local IPC endpoints (unix/pipe) are not allowed for dynamic relays")
+	}
+	if strings.TrimSpace(ep.Host) == "" || ep.Port < 1 || ep.Port > 65535 {
+		return nil, errors.New("dynamic relay next hop requires explicit host and port")
+	}
+	if denyPrivate {
+		if isPrivateOrInternalHost(ep.Host) {
+			return nil, fmt.Errorf("relay next hop %s:%d denied by private-network policy", ep.Host, ep.Port)
+		}
+		if ip := net.ParseIP(ep.Host); ip == nil {
+			addrs, lerr := net.DefaultResolver.LookupIPAddr(ctx, ep.Host)
+			if lerr != nil || len(addrs) == 0 {
+				return nil, fmt.Errorf("resolve relay next hop %s: %w", ep.Host, lerr)
+			}
+			var chosen net.IP
+			for _, a := range addrs {
+				if IsPrivateOrInternalIP(a.IP) {
+					return nil, fmt.Errorf("resolved relay next hop %s (%s) denied by private-network policy", a.IP.String(), ep.Host)
+				}
+				if chosen == nil {
+					chosen = a.IP
+				}
+			}
+			if ep.ServerName == "" {
+				ep.ServerName = ep.Host
+			}
+			ep.Host = chosen.String()
+		}
+	}
+	return ep, nil
+}
+
 func handleOnionRelay(rctx RelayContext) error {
 	var parsed struct {
 		Next string `json:"next"`
@@ -314,7 +353,9 @@ func handleOnionRelay(rctx RelayContext) error {
 		SendControlError(rctx.InTunnel, `Missing "next" hop endpoint`)
 		return nil
 	}
-	nextEp, err := core.ParseEndpoint(parsed.Next, "127.0.0.1")
+	ctx, cancel := context.WithTimeout(context.Background(), rctx.ConnectTimeout)
+	defer cancel()
+	nextEp, err := resolveAndValidateDynamicRelayEndpoint(ctx, parsed.Next, rctx.DenyPrivate)
 	if err != nil {
 		SendControlError(rctx.InTunnel, err.Error())
 		return nil
@@ -328,9 +369,7 @@ func handleOnionRelay(rctx RelayContext) error {
 		})
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), rctx.ConnectTimeout)
 	nextSock, err := core.DialTransport(ctx, nextEp, core.TransportOptions{})
-	cancel()
 	if err != nil {
 		return fmt.Errorf("connect to next hop %s: %w", core.FormatEndpoint(nextEp), err)
 	}
@@ -455,7 +494,9 @@ func handlePTPDynamicRelay(rctx RelayContext) error {
 		return nil
 	}
 
-	nextEp, err := core.ParseEndpoint(head.Endpoint, "127.0.0.1")
+	valCtx, valCancel := context.WithTimeout(context.Background(), rctx.ConnectTimeout)
+	nextEp, err := resolveAndValidateDynamicRelayEndpoint(valCtx, head.Endpoint, rctx.DenyPrivate)
+	valCancel()
 	if err != nil {
 		SendControlError(rctx.InTunnel, err.Error())
 		return nil
